@@ -1,0 +1,46 @@
+{
+  "name": "hallway",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "lint": "eslint",
+    "dev:ai": "set -a; for f in gemini-hallway gemini-mod groq openrouter; do [ -f ~/.claude/secrets/$f.env ] && . ~/.claude/secrets/$f.env; done; GEMINI_API_KEY=${GEMINI_API_KEY}; set +a; next dev",
+    "dev:local": "set -a; . ~/.claude/secrets/supabase-local.env; for f in gemini-hallway gemini-mod groq openrouter; do [ -f ~/.claude/secrets/$f.env ] && . ~/.claude/secrets/$f.env; done; set +a; next dev -p 3211",
+    "games": "node scripts/build-games.mjs",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@supabase/ssr": "^0.12.7",
+    "@supabase/supabase-js": "^2.120.0",
+    "katex": "^0.19.1",
+    "next": "15.5.29",
+    "obscenity": "^0.4.6",
+    "react": "19.1.0",
+    "react-dom": "19.1.0",
+    "react-markdown": "^10.1.0",
+    "rehype-katex": "^7.0.1",
+    "remark-math": "^6.0.0",
+    "server-only": "^0.0.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@eslint/eslintrc": "^3",
+    "@tailwindcss/postcss": "^4",
+    "@types/node": "^24.19.4",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "eslint": "^9",
+    "eslint-config-next": "15.5.29",
+    "tailwindcss": "^4",
+    "typescript": "^5",
+    "vitest": "^5.1.2"
+  },
+  "overrides": {
+    "postcss": "^8.5.34",
+    "katex": "$katex"
+  }
+}

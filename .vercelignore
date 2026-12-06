@@ -1,0 +1,9 @@
+node_modules
+.next
+.next.nosync
+.env*
+tsconfig.tsbuildinfo
+supabase/.temp
+supabase/legacy
+docs
+tests
