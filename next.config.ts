@@ -40,9 +40,11 @@ const nextConfig: NextConfig = {
   // iCloud skips anything ending in ".nosync".
   distDir: process.env.VERCEL || process.env.HOME_NODE ? ".next" : ".next.nosync", // .nosync keeps iCloud from syncing local builds
   outputFileTracingRoot: path.join(__dirname),
-  // Dell and Vercel must run the same build: src/middleware.ts compares this id before sending anyone to the Dell.
+  // Dell and Vercel must run the same commit: src/middleware.ts compares HALLWAY_BUILD before sending anyone to the Dell.
+  // Their compiled files still differ slightly, so each has its own Next build id: if hosting switches while someone is
+  // browsing, Next sees the new id and does a full page load instead of mixing the two.
   env: { HALLWAY_BUILD: process.env.HALLWAY_BUILD ?? "dev" },
-  ...(process.env.HALLWAY_BUILD ? { generateBuildId: () => process.env.HALLWAY_BUILD! } : {}),
+  ...(process.env.HALLWAY_BUILD ? { generateBuildId: () => process.env.HALLWAY_BUILD! + (process.env.HOME_NODE ? "-dell" : "") } : {}),
   ...(process.env.HOME_NODE ? { output: "standalone" as const } : {}),
   poweredByHeader: false,
   compress: true,

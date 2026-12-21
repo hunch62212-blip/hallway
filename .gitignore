@@ -48,3 +48,4 @@ supabase/.temp/
 .env*
 !.env.example
 /node_modules.nosync/
+/home-static.tgz
