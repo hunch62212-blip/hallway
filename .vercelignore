@@ -1,9 +1,7 @@
-node_modules
-.next
-.next.nosync
+node_modules*
+.next*
 .env*
-tsconfig.tsbuildinfo
-supabase/.temp
-supabase/legacy
+Dockerfile
+docker-compose.yml
 docs
 tests
