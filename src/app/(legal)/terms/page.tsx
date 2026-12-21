@@ -59,7 +59,7 @@ export default function Terms() {
 
     <h2>6. Ask (AI study help)</h2>
     <ul>
-      <li>Ask sends your questions to AI providers (for example Google Gemini, Groq, OpenRouter, or a server we run) to produce answers. Don&apos;t put personal information in your questions.</li>
+      <li>Ask sends your questions to AI providers (for example Google Gemini or Groq) to produce answers. Don&apos;t put personal information in your questions.</li>
       <li><b>AI answers can be wrong, out of date, or incomplete.</b> Check anything important, and don&apos;t rely on AI for medical, legal, financial or safety decisions.</li>
       <li>Follow your teachers&apos; and school&apos;s rules on AI. Submitting AI answers as your own work may break your school&apos;s academic integrity policy, and that is your responsibility.</li>
       <li>Ask has usage limits and may be turned off at any time. Your Ask chats are deleted automatically after 14 days.</li>

@@ -139,7 +139,7 @@ const locked = new Map<string, number>();
 /** Client IP. On Vercel, x-real-ip / x-vercel-forwarded-for are set by the platform and can't be spoofed;
  *  the left-most x-forwarded-for entry can be, so it is only a last resort (local dev). */
 export const clientIp = (req: Request) =>
-  (req.headers.get("x-vercel-forwarded-for")?.split(",")[0] || req.headers.get("x-real-ip") || req.headers.get("x-forwarded-for")?.split(",").at(-1) || "local").trim();
+  ((process.env.HOME_NODE && req.headers.get("x-hallway-ip")) || req.headers.get("x-vercel-forwarded-for")?.split(",")[0] || req.headers.get("x-real-ip") || req.headers.get("x-forwarded-for")?.split(",").at(-1) || "local").trim();
 
 function prune() {
   if (lastAt.size < 2000) return;

@@ -5,7 +5,7 @@ import { getSettings } from "../settings";
 import { isBlocked } from "../../filter";
 import { SECURITY, OutputScreen } from "./guard";
 
-/** We pick the model, not the student. Order comes from AI_ORDER (default: Gemini → Groq → OpenRouter → Mac mini).
+/** We pick the model, not the student. Order comes from AI_ORDER (default: Gemini → Groq).
  *  A provider that fails or hits a limit is benched for its cooldown and the next one answers. */
 const bench = new Map<string, number>();        // provider id -> benched until (ms)
 const usage = new Map<string, { day: string; n: number }>();
@@ -62,7 +62,7 @@ function wordEnd(s: string) { let i = s.length; while (i > 0 && !/\s/.test(s[i -
 
 /** Streams the answer from the first provider that works. Falls through only if nothing was streamed yet. */
 export async function* route(turns: Turn[], signal: AbortSignal, pin?: string): AsyncGenerator<Event> {
-  const order = await chainFor("ai_order", "gemini,groq,openrouter,ollama");
+  const order = await chainFor("ai_order", "gemini,groq");
   const last = turns.at(-1)?.content ?? "";
   const wantWeb = NEEDS_WEB.test(last);
   // Prefer a web-capable provider for "current events" questions, without skipping the rest of the chain.

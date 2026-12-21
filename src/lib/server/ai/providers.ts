@@ -62,35 +62,7 @@ export const gemini: Provider = {
   },
 };
 
-/* Your Mac mini via Ollama. Kept small: one 4B model, short context, unloads after 10 idle minutes. */
-export const ollama: Provider = {
-  id: "ollama", label: "Hallway Local", web: false,
-  configured: () => !!process.env.OLLAMA_URL,
-  async *stream(system, turns, o) {
-    const ctl = AbortSignal.any([o.signal, AbortSignal.timeout(120_000)]);
-    let res: Response;
-    try {
-      res = await fetch(`${process.env.OLLAMA_URL}/api/chat`, {
-        method: "POST", signal: ctl,
-        headers: { "content-type": "application/json", ...(process.env.OLLAMA_TOKEN ? { authorization: `Bearer ${process.env.OLLAMA_TOKEN}` } : {}) },
-        body: JSON.stringify({
-          model: modelOverride.ollama || process.env.OLLAMA_MODEL || "qwen3.5:4b", stream: true, think: false, keep_alive: "10m",
-          options: { num_ctx: 4096, num_predict: 1200, temperature: 0.4 },
-          messages: [{ role: "system", content: system }, ...turns],
-        }),
-      });
-    } catch { throw new ProviderError("Mac mini is offline", 60_000); }
-    if (!res.ok) throw httpError("Ollama", res.status, await res.text());
-    for await (const l of lines(res)) {
-      if (!l) continue;
-      const j = JSON.parse(l);
-      if (j.error) throw new ProviderError(`Ollama: ${j.error}`, 30_000);
-      if (j.message?.content) yield j.message.content as string;
-    }
-  },
-};
-
-/* Any OpenAI-compatible API (Groq, OpenAI, OpenRouter, Mistral…). One key per provider — no account rotation. */
+/* Any OpenAI-compatible API (used for Groq). One key per provider — no account rotation. */
 function openAICompatible(id: string, label: string, env: { key: string; base: string; model: string }, defaults: { base: string; model: string }, webTool?: object): Provider {
   return {
     id, label, web: !!webTool,
@@ -112,13 +84,9 @@ function openAICompatible(id: string, label: string, env: { key: string; base: s
   };
 }
 export const groq = openAICompatible("groq", "Groq", { key: "GROQ_API_KEY", base: "GROQ_BASE_URL", model: "GROQ_MODEL" }, { base: "https://api.groq.com/openai/v1", model: "openai/gpt-oss-120b" }, { type: "browser_search" });
-export const openai = openAICompatible("openai", "OpenAI", { key: "OPENAI_API_KEY", base: "OPENAI_BASE_URL", model: "OPENAI_MODEL" }, { base: "https://api.openai.com/v1", model: "gpt-5-mini" });
-
-// OpenRouter free models: 50 requests/day on a free account, so it sits behind Gemini and Groq.
-export const openrouter = openAICompatible("openrouter", "OpenRouter", { key: "OPENROUTER_API_KEY", base: "OPENROUTER_BASE_URL", model: "OPENROUTER_MODEL" }, { base: "https://openrouter.ai/api/v1", model: "openrouter/free" });
 
 export const DEFAULT_MODELS: Record<string, string> = {
-  gemini: process.env.GEMINI_MODEL || "gemini-3.5-flash", ollama: process.env.OLLAMA_MODEL || "qwen3.5:4b",
-  groq: process.env.GROQ_MODEL || "openai/gpt-oss-120b", openrouter: process.env.OPENROUTER_MODEL || "openrouter/free", openai: process.env.OPENAI_MODEL || "gpt-5-mini",
+  gemini: process.env.GEMINI_MODEL || "gemini-3.5-flash", groq: process.env.GROQ_MODEL || "openai/gpt-oss-120b",
 };
-export const PROVIDERS: Record<string, Provider> = { gemini, groq, openrouter, ollama, openai };
+/** Hallway uses Gemini and Groq only (owner's decision). */
+export const PROVIDERS: Record<string, Provider> = { gemini, groq };

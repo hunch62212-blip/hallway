@@ -1,0 +1,22 @@
+# Hallway on the Dell. Secrets live in ~/hallway.env on the server (never in git). Deploy with scripts/deploy.sh.
+services:
+  hallway:
+    image: hallway:${HALLWAY_BUILD:-latest}
+    container_name: hallway
+    build:
+      context: .
+      args: [HALLWAY_BUILD, NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_ANON_KEY]
+    env_file: [../hallway.env]
+    ports: ["127.0.0.1:3300:3000"]
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp, /app/.next/cache]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 1g
+    cpus: 2
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health',{headers:{'x-hallway-key':process.env.HOME_SECRET}}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
