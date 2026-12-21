@@ -1,7 +1,10 @@
+# Keep the same list as .vercelignore: Tailwind reads every file, so a difference changes the CSS file name.
+.git
+.vercel
 node_modules*
 .next*
-.git
 .env*
-.vercel
+Dockerfile
+docker-compose.yml
 docs
 tests

@@ -10,3 +10,14 @@ echo "== Dell"
 ssh dell-nas "set -e; cd ~/hallway; git fetch -q origin $BRANCH; git checkout -q --detach $SHA; set -a; . ~/hallway.env; HALLWAY_BUILD=$SHA; set +a; docker compose build -q; docker compose up -d --wait"
 echo "== Vercel"
 vercel deploy --prod --yes --scope harshans-projects-9cb07fd2 --build-env HALLWAY_BUILD="$SHA"
+
+echo "== Same files on both?"
+MISSING=$(ssh dell-nas 'docker exec hallway sh -c "cd .next/static && find . -type f"' | while read -r f; do
+  p=$(printf %s "${f#./}" | sed 's/\[/%5B/g;s/\]/%5D/g;s/(/%28/g;s/)/%29/g')
+  [ "$(curl -s -o /dev/null -w '%{http_code}' "https://hallwayalpha.vercel.app/_next/static/$p")" = 200 ] || echo "$f"
+done)
+if [ -n "$MISSING" ]; then
+  echo "$MISSING"; echo "Builds differ, so the Dell copy was stopped. Vercel is serving Hallway."
+  ssh dell-nas 'docker stop hallway >/dev/null'; exit 1
+fi
+echo "Yes. Done."
