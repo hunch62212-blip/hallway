@@ -1,15 +1,13 @@
 -- Private realtime channels for Hallway (typing + presence).
 --
--- NOT a migration: apply this by hand (Supabase SQL editor or psql) on each project, then:
---   1. In the dashboard: Realtime -> Settings -> turn OFF "Allow public access" (so only private channels are allowed).
---   2. Set NEXT_PUBLIC_REALTIME_PRIVATE=1 in the app's environment and redeploy. The client then opens every
---      channel with `private: true`, and these policies decide who may join.
--- Until both are done the app keeps using public channels (the flag defaults off), so nothing breaks.
+-- NOT a migration: apply by hand on each project BEFORE deploying the app. The client opens every channel with
+-- `private: true`, and these policies decide who may join. After the deploy, turn OFF "Allow public access" in
+-- Realtime -> Settings, so only private channels are allowed.
 --
 -- Topics used by the client (src/lib/store.tsx):
 --   presence        - who is online. Any signed-in user may join and track.
 --   room:<uuid>     - typing in one text channel or DM/group convo. Members of that room only.
--- Postgres-change subscriptions ("db" channel) are already filtered by table RLS and are not affected.
+--   db              - row changes. Any signed-in user may join; table RLS decides which rows they receive.
 
 create or replace function public.realtime_room_member(room text)
 returns boolean
@@ -28,7 +26,7 @@ $$;
 revoke all on function public.realtime_room_member(text) from public;
 grant execute on function public.realtime_room_member(text) to authenticated;
 
-alter table realtime.messages enable row level security;
+-- realtime.messages already has row level security on (Supabase owns the table and enables it).
 
 drop policy if exists "hallway: receive on allowed topics" on realtime.messages;
 create policy "hallway: receive on allowed topics" on realtime.messages
@@ -36,7 +34,7 @@ create policy "hallway: receive on allowed topics" on realtime.messages
   using (
     realtime.messages.extension in ('broadcast', 'presence')
     and (
-      (select realtime.topic()) = 'presence'
+      (select realtime.topic()) in ('presence', 'db')
       or ((select realtime.topic()) like 'room:%' and public.realtime_room_member(substr((select realtime.topic()), 6)))
     )
   );

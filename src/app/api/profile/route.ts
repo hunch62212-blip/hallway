@@ -1,6 +1,7 @@
 import { userFrom, sbAdmin } from "@/lib/server/supabase";
 import { validateSignup } from "@/lib/signup";
-import { hit, tooMany, LIMITS } from "@/lib/server/ratelimit";
+import { hit, hitAll, tooMany, LIMITS } from "@/lib/server/ratelimit";
+import { clientIp } from "@/lib/server/ai/guard";
 import { json, readJson } from "@/lib/server/http";
 import { z } from "zod";
 
@@ -25,6 +26,10 @@ export async function POST(req: Request) {
     return json({ error: "UNDER_13" }, 403);
   }
   if (err) return json({ error: err }, 400);
+  // Slows bot sign-ups: a login without a profile can't read or do anything (supabase/sql/hardening_20261222.sql).
+  const ip = clientIp(req);
+  const net = await hitAll([[`signup:h:${ip}`, LIMITS.signupIpPerHour, 3600], [`signup:d:${ip}`, LIMITS.signupIpPerDay, 86400]]);
+  if (!net.ok) return tooMany(net.retryAfter, "Too many new accounts from this network. Try again later.");
   const sb = sbAdmin();
   const { data: lounge } = await sb.from("servers").select("id").eq("featured", true).order("created_at").limit(1).maybeSingle();
   const { error } = await sb.from("profiles").insert({

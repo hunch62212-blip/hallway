@@ -8,5 +8,8 @@ export default defineConfig({
       "server-only": path.resolve(__dirname, "tests/server-only-stub.ts"),
     },
   },
-  test: { include: ["tests/**/*.test.ts"], environment: "node" },
+  test: {
+    include: ["tests/**/*.test.ts"], environment: "node",
+    server: { deps: { external: [/node_modules\.nosync/] } }, // node_modules links to this folder (keeps iCloud out)
+  },
 });

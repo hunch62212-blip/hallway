@@ -49,8 +49,11 @@ const num = (k: string, d: number) => Number(process.env[k] || d);
 export const LIMITS = {
   actionPerMin: num("RL_ACTION_PER_MIN", 60),
   invitePerHour: num("RL_INVITE_USE_PER_HOUR", 20),
+  inviteLookPerHour: num("RL_INVITE_LOOK_PER_HOUR", 300), // per IP; a whole school can share one
   uploadPerHour: num("RL_UPLOAD_PER_HOUR", 30),
   profilePerHour: num("RL_PROFILE_PER_HOUR", 5),
+  signupIpPerHour: num("RL_SIGNUP_IP_PER_HOUR", 30), // new profiles per network; a class can sign up together
+  signupIpPerDay: num("RL_SIGNUP_IP_PER_DAY", 100),
   historyPerHour: num("RL_HISTORY_PER_HOUR", 200),
   ytPerHour: num("RL_YT_PER_HOUR", 60),
   aiUserPerHour: num("AI_USER_PER_HOUR", 30),

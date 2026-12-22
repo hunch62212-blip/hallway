@@ -311,7 +311,7 @@ async function handle(repo: Repo, me: Profile, a: Action): Promise<ActionResult 
     case "invite.create": {
       const s = await repo.one("servers", { id: a.server_id }) ?? fail("Server not found.");
       await need(repo, s.id, me, s.visibility === "private" ? "mod" : "member");
-      const code = Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => "abcdefghjkmnpqrstuvwxyz23456789"[b % 31]).join("");
+      const code = Array.from(crypto.getRandomValues(new Uint8Array(10)), (b) => "abcdefghjkmnpqrstuvwxyz23456789"[b % 31]).join("");
       await repo.insert("invites", {
         id: uid(), code, server_id: s.id, created_by: me.id, uses: 0, max_uses: a.max_uses,
         expires_at: a.expires_hours ? new Date(Date.now() + a.expires_hours * 3600_000).toISOString() : null,
@@ -374,6 +374,8 @@ async function handle(repo: Repo, me: Profile, a: Action): Promise<ActionResult 
       const theirs = await roleIn(repo, a.server_id, a.user_id) ?? fail("Not a member.");
       if (a.role === "owner" || theirs === "owner") fail("Ownership can't be changed here.");
       if (!me.is_admin && ROLE_RANK[a.role] >= ROLE_RANK[mine]) fail("You can only assign roles below your own.");
+      // Same rule as kicking: an admin can step down, but can't change someone of equal or higher rank.
+      if (!me.is_admin && a.user_id !== me.id && ROLE_RANK[theirs] >= ROLE_RANK[mine]) fail("You can't change the role of someone with an equal or higher role.");
       await repo.update("members", { server_id: a.server_id, user_id: a.user_id }, { role: a.role });
       await audit(repo, me, "member.role", a.user_id, a.role);
       return;
@@ -388,6 +390,8 @@ async function handle(repo: Repo, me: Profile, a: Action): Promise<ActionResult 
     }
 
     case "message.send": {
+      // Exactly one destination: validateContent only checks access to the channel when both are given.
+      if (a.channel_id && a.convo_id) fail("Pick one place to send this.");
       const content = a.content.trim().slice(0, MAX_MESSAGE);
       if (!content && !a.image_url && !a.poll) { assertNotMuted(me); fail("Message is empty."); }
       const text = [content, a.poll?.question, ...(a.poll?.options ?? [])].filter(Boolean).join("\n");
@@ -406,6 +410,8 @@ async function handle(repo: Repo, me: Profile, a: Action): Promise<ActionResult 
         if (!r || (r.channel_id ?? null) !== (a.channel_id ?? null) || (r.convo_id ?? null) !== (a.convo_id ?? null)) fail("You can only reply to messages in this conversation.");
       }));
       const [recent] = await Promise.all([burst, where, refs]);
+      // One upload, one message: otherwise a rejected image could be reposted until the moderation model lets it through.
+      if (a.image_url && (await repo.one("messages", { image_url: a.image_url }))) fail("That image was already used. Upload it again.");
       if (recent.length >= BURST.count) fail("Slow down a little — you're sending messages too fast.");
       // The moderation model runs only once the cheap permission, slowmode and burst checks pass, so spam and
       // messages that could never post don't spend model quota or hold the sender for seconds.
@@ -455,9 +461,10 @@ async function handle(repo: Repo, me: Profile, a: Action): Promise<ActionResult 
         }
         await audit(repo, me, "message.delete", m.id, m.content.slice(0, 80));
       }
-      await repo.update("messages", { id: m.id }, { deleted: true, content: "", image_url: null, poll: null });
-      // The route deletes the stored file. Images the agent rejected as minor_safety are kept for legal preservation.
+      // The route deletes the stored file. Images the agent rejected as minor_safety are kept for legal preservation,
+      // and so is their path, so the same file can't be posted again.
       const keep = m.image_status === "rejected" && (m.image_note ?? "").startsWith("minor_safety");
+      await repo.update("messages", { id: m.id }, { deleted: true, content: "", image_url: keep ? m.image_url : null, poll: null });
       return { ok: true, ...(m.image_url && !keep ? { removedImage: m.image_url } : {}) };
     }
     case "message.pin": {
@@ -580,7 +587,7 @@ async function handle(repo: Repo, me: Profile, a: Action): Promise<ActionResult 
       }
       if (a.type === "admin.report") await repo.update("reports", { id: a.report_id }, { status: a.status, resolved_by: me.id });
       if (a.type === "admin.image") {
-        await repo.update("messages", { id: a.message_id }, { image_status: a.approve ? "approved" : "rejected", image_note: a.note ?? null, ...(a.approve ? {} : { image_url: null }) });
+        await repo.update("messages", { id: a.message_id }, { image_status: a.approve ? "approved" : "rejected", image_note: a.note ?? null }); // the path stays on a rejected message so the file can't be reposted; it is never shown
       }
       if (a.type === "admin.ban") await repo.update("profiles", { id: a.user_id }, { banned: a.banned });
       if (a.type === "admin.mute") await repo.update("profiles", { id: a.user_id }, { muted_until: a.seconds ? new Date(Date.now() + a.seconds * 1000).toISOString() : null });

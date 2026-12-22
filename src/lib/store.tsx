@@ -183,8 +183,8 @@ class DemoBackend extends Base implements Backend {
 const PROFILE_COLS = "id,username,display_name,bio,pronouns,avatar_color,banner_color,avatar_url,avatar_status,status,custom_status,dm_privacy,playing,created_at";
 const RELOAD_ON = new Set(["members", "convo_members", "friendships"]);
 const REMEMBER_KEY = "hallway:remember", ALIVE_COOKIE = "hw_alive", REMEMBER_DAYS = 90;
-/** Private (RLS-checked) realtime channels. Leave off until supabase/sql/realtime_private.sql has been applied. */
-const PRIVATE_RT = process.env.NEXT_PUBLIC_REALTIME_PRIVATE === "1";
+/** Private (RLS-checked) realtime channels. Needs supabase/sql/realtime_private.sql; set to "0" on a project without it. */
+const PRIVATE_RT = process.env.NEXT_PUBLIC_REALTIME_PRIVATE !== "0";
 const IMG_TTL_MS = 12 * 60_000; // server signs for 15 min; refresh a bit before that
 
 class LiveBackend extends Base implements Backend {
@@ -251,7 +251,7 @@ class LiveBackend extends Base implements Backend {
   }
   private async listen() {
     await this.sb.removeAllChannels(); // wait: channel(topic) would hand back a channel that's still closing
-    this.sb.channel("db").on("postgres_changes", { event: "*", schema: "public" }, (p) => {
+    this.sb.channel("db", { config: { private: PRIVATE_RT } }).on("postgres_changes", { event: "*", schema: "public" }, (p) => {
       const t = p.table as Table;
       if (!(t in this.db)) return;
       const rows = this.db[t] as { id: string }[];

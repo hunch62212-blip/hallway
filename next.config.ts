@@ -46,6 +46,7 @@ const nextConfig: NextConfig = {
   env: { HALLWAY_BUILD: process.env.HALLWAY_BUILD ?? "dev" },
   ...(process.env.HALLWAY_BUILD ? { generateBuildId: () => process.env.HALLWAY_BUILD! + (process.env.HOME_NODE ? "-dell" : "") } : {}),
   ...(process.env.HOME_NODE ? { output: "standalone" as const } : {}),
+  images: { unoptimized: true }, // next/image isn't used; this turns off the public /_next/image resizer
   poweredByHeader: false,
   compress: true,
   productionBrowserSourceMaps: false,

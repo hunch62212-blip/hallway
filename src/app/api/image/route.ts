@@ -12,7 +12,8 @@ export async function GET(req: Request) {
   const { data: m } = await sb.from("messages").select("image_url,image_status,channel_id,convo_id").eq("id", id).maybeSingle();
   if (!m?.image_url) return new NextResponse(null, { status: 404 });
   const me = await profileOf(uid);
-  let allowed = !!me?.is_admin;
+  if (!me || me.banned) return new NextResponse(null, { status: 403 });
+  let allowed = me.is_admin;
   if (!allowed && m.image_status === "approved") {
     if (m.channel_id) {
       const { data: ch } = await sb.from("channels").select("server_id").eq("id", m.channel_id).maybeSingle();
