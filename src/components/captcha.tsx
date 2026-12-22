@@ -1,9 +1,9 @@
 "use client";
 import { useEffect, useRef } from "react";
 
-/** Cloudflare Turnstile. Renders only when NEXT_PUBLIC_TURNSTILE_SITE_KEY is set; Supabase Auth verifies the token
- *  once CAPTCHA protection is switched on in the Supabase dashboard (Auth → Attack Protection). */
-export const CAPTCHA_SITE_KEY = process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY ?? "";
+/** Cloudflare Turnstile. Supabase Auth verifies the token (Auth → Attack Protection, where the secret key lives).
+ *  The site key is public. Set NEXT_PUBLIC_TURNSTILE_SITE_KEY="" to turn the widget off, e.g. with a local Supabase. */
+export const CAPTCHA_SITE_KEY = process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY ?? "0x4AAAAAAG8uTGOfFb1vMiwh";
 
 type TS = { render(el: HTMLElement, o: object): string; reset(id?: string): void; remove(id: string): void };
 declare global { interface Window { turnstile?: TS } }
