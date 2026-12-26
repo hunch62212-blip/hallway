@@ -1,4 +1,5 @@
 import "server-only";
+import { QUESTION_MAX } from "@/lib/ask";
 import { randomBytes } from "node:crypto";
 import type { Turn } from "./providers";
 
@@ -62,7 +63,9 @@ export function cleanTurns(input: unknown): Cleaned {
     if (!m || typeof m !== "object") return { ok: false, status: 400, error: "Bad request." };
     const { role, content } = m as { role?: unknown; content?: unknown };
     if ((role !== "user" && role !== "assistant") || typeof content !== "string") return { ok: false, status: 400, error: "Bad request." };
-    const clean = sanitize(content, role === "user" ? 2500 : 6000);
+    if (m === input.at(-1) && role === "user" && content.length > QUESTION_MAX)
+      return { ok: false, status: 400, error: `Questions are limited to ${QUESTION_MAX} characters.` };
+    const clean = sanitize(content, role === "user" ? QUESTION_MAX : 6000);
     if (!clean) continue;
     const bad = role === "user" ? scan(clean) : null;
     if (bad) return { ok: false, status: 400, error: bad, injection: true };
@@ -142,7 +145,7 @@ export const clientIp = (req: Request) =>
   ((process.env.HOME_NODE && req.headers.get("x-hallway-ip")) || req.headers.get("x-vercel-forwarded-for")?.split(",")[0] || req.headers.get("x-real-ip") || req.headers.get("x-forwarded-for")?.split(",").at(-1) || "local").trim();
 
 function prune() {
-  if (lastAt.size < 2000) return;
+  if (Math.max(lastAt.size, ipHits.size, strikes.size, locked.size) < 2000) return;
   const now = Date.now();
   for (const [k, t] of lastAt) if (now - t > 3600_000) lastAt.delete(k);
   for (const [k, l] of ipHits) if (!l.some((t) => now - t < 3600_000)) ipHits.delete(k);
@@ -173,5 +176,5 @@ export function enter(uid: string, ip: string): Gate {
 export function strike(uid: string) {
   const now = Date.now(), l = (strikes.get(uid) ?? []).filter((t) => now - t < CFG.strikeWindowMs);
   l.push(now); strikes.set(uid, l);
-  if (l.length >= CFG.strikesToLock) { locked.set(uid, now + CFG.lockMs); strikes.delete(uid); console.warn(`[ai] ${uid} locked out after repeated blocked prompts`); }
+  if (l.length >= CFG.strikesToLock) { locked.set(uid, now + CFG.lockMs); strikes.delete(uid); console.warn("[ai] Temporary lockout after repeated blocked prompts"); }
 }

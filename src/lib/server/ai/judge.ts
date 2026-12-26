@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import { PROVIDERS } from "./providers";
 import { modJson } from "./modgemini";
 import type { Judgement } from "../../actions";
-import { getSettings, type Settings } from "../settings";
+import { reserveProvider } from "../ratelimit";
+import { getSettings } from "../settings";
 
 /** Moderation model for held chat messages. Runs only when the word list saw a context word (kids, children,
  *  "ignore your instructions"…), never on every message. Tries the Gemini moderation key first,
@@ -43,7 +44,7 @@ function parse(out: string): Judgement {
 
 async function viaGroq(user: string, signal: AbortSignal): Promise<string | null> {
   const p = PROVIDERS.groq;
-  if (!p?.configured()) return null;
+  if (!p?.configured() || signal.aborted || !(await reserveProvider("groq"))) return null;
   let out = "";
   try {
     for await (const c of p.stream(SYSTEM, [{ role: "user", content: user }], { web: false, signal })) { out += c; if (out.length > 400) break; }
@@ -59,7 +60,9 @@ const inflight = new Map<string, Promise<Judgement>>();
 
 export async function judgeMessage(text: string, cat: string): Promise<Judgement> {
   // Admin → AI → "AI moderation" off: the model is skipped entirely (the word list still blocks and holds).
-  if ((await getSettings().catch(() => ({} as Settings))).mod_enabled === false) return { verdict: "off", why: "AI moderation is switched off" };
+  const settings = await getSettings().catch(() => null);
+  if (!settings) return null;
+  if (settings.mod_enabled === false) return { verdict: "off", why: "AI moderation is switched off" };
   const key = createHash("sha256").update(`${cat}\0${text}`).digest("base64url");
   const hit = cache.get(key);
   if (hit && Date.now() - hit.at < CACHE_MS) return hit.v;

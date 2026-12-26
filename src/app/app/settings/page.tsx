@@ -15,6 +15,7 @@ export default function Settings() {
   const { b, me } = useStore();
   const toast = useToast(); const router = useRouter();
   const [prefs, setPrefs] = usePrefs();
+  const [exporting, setExporting] = useState(false);
   const [tab, setTab] = useState<Tab>("profile");
   const [f, setF] = useState(() => ({ display_name: me?.display_name ?? "", bio: me?.bio ?? "", pronouns: me?.pronouns ?? "", custom_status: me?.custom_status ?? "", avatar_color: me?.avatar_color ?? COLORS[0], banner_color: me?.banner_color ?? "#26241f" }));
   if (!me) return null;
@@ -102,10 +103,34 @@ export default function Settings() {
             <div className="space-y-5">
               <h1 className="text-[22px] font-semibold tracking-tight">Your data</h1>
               <p className="text-fg-2 text-[14px]">We store your username, display name, birth year, profile, messages, and the servers you join. We never sell it and there are no ads in chat. See the <a className="underline" href="/privacy" target="_blank" rel="noopener noreferrer">Privacy Policy</a>.</p>
-              <button className="btn btn-ghost" onClick={() => {
-                const mine = { profile: me, messages: b.db.messages.filter((m) => m.author_id === me.id), servers: b.db.members.filter((m) => m.user_id === me.id) };
-                const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([JSON.stringify(mine, null, 2)], { type: "application/json" })); a.download = "hallway-data.json"; a.click();
-              }}>Download my data</button>
+              <button className="btn btn-ghost" disabled={exporting} onClick={async () => {
+                setExporting(true);
+                const read = async (table: "messages" | "members") => {
+                  const rows: unknown[] = [];
+                  let cursor: string | null = null;
+                  do {
+                    if (b.meId !== me.id) throw new Error();
+                    const params = new URLSearchParams({ table });
+                    if (cursor) params.set("after",cursor);
+                    const res = await fetch("/api/export?" + params, { headers:b.authHeaders(), signal:AbortSignal.timeout(20_000) });
+                    if (!res.ok || b.meId !== me.id) throw new Error();
+                    const page = await res.json();
+                    rows.push(...page.rows);
+                    cursor = page.next;
+                  } while (cursor);
+                  return rows;
+                };
+                try {
+                  const [messages, servers] = LIVE ? await Promise.all([read("messages"),read("members")]) :
+                    [b.db.messages.filter(m => m.author_id === me.id), b.db.members.filter(m => m.user_id === me.id)];
+                  if (b.meId !== me.id) return;
+                  const a = document.createElement("a");
+                  a.href = URL.createObjectURL(new Blob([JSON.stringify({ profile:me,messages,servers },null,2)], { type:"application/json" }));
+                  a.download = "hallway-data.json"; a.click();
+                  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+                } catch { toast("Couldn’t finish the export. Please retry.", "error"); }
+                finally { setExporting(false); }
+              }}>{exporting ? "Preparing download…" : "Download my data"}</button>
               {!LIVE && (
                 <div className="border-t border-line pt-5"><div className="font-medium mb-1">Demo mode</div>
                   <p className="text-fg-3 text-[13px] mb-3">Everything is stored in this browser. Reset to start over with fresh demo data.</p>

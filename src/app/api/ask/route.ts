@@ -1,14 +1,15 @@
-import { after } from "next/server";
+import { incident } from "@/lib/server/events";
+import { ASK_BYTES } from "@/lib/ask";
 import { route, status } from "@/lib/server/ai/router";
 import { DEFAULT_MODELS } from "@/lib/server/ai/providers";
 import { getSettings } from "@/lib/server/settings";
 import { checkText } from "@/lib/filter";
 import { userFrom, profileOf, sbAdmin } from "@/lib/server/supabase";
 import { cleanTurns, enter, clientIp } from "@/lib/server/ai/guard";
-import { hit, hitAll, LIMITS } from "@/lib/server/ratelimit";
-import { LIVE, DEMO_ALLOWED } from "@/lib/server/http";
+import { hitAll, LIMITS } from "@/lib/server/ratelimit";
+import { LIVE, DEMO_ALLOWED, readJson } from "@/lib/server/http";
 
-const MAX_BODY = 60_000;
+export const maxDuration = 120;
 const STREAM_MAX_MS = Number(process.env.AI_STREAM_MAX_MS || 90_000); // hard cap on one answer
 
 /** One profile read covers both the ban check and the timeout check. */
@@ -24,18 +25,14 @@ const fail = (error: string, status: number, retryAfter?: number, timeout?: numb
 /** Self-harm in the AI chat: flag for staff (no chat content is copied into the report), at most once per user per 6h. */
 async function escalateSelfHarm(uid: string) {
   if (!LIVE) return;
-  const once = await hit(`selfharm-flag:${uid}`, 1, 6 * 3600);
-  if (!once.ok) return;
-  const { error } = await sbAdmin().from("reports").insert({
-    reporter_id: "system", target_type: "user", target_id: uid, reason: "Possible self-harm — check in with this student",
-    details: "Flagged automatically from Hallway Help (AI chat). Message content is not copied here.", severity: "critical", status: "open", auto: true,
-  });
-  if (error) console.error(`[ask] self-harm escalation failed: ${error.code}`);
+  const { error } = await sbAdmin().rpc("hallway_ask_flag_v1", { p_actor: uid });
+  if (error) throw new Error("Could not save report");
 }
 
 /** Every model a student can pick: configured providers the admin hasn't switched off, with the model name each one runs. */
 export async function GET() {
-  const st = await getSettings().catch(() => ({} as Awaited<ReturnType<typeof getSettings>>));
+  const st = await getSettings().catch(() => null);
+  if (!st) return fail("Settings temporarily unavailable.", 503);
   const off = st.ai_disabled ?? [], names = st.ai_models ?? {};
   return Response.json({ providers: status().filter((p) => p.configured && !off.includes(p.id)).map(({ id, label, benchedFor }) => ({ id, label, model: names[id] || DEFAULT_MODELS[id] || "", up: benchedFor === 0 })) }, { headers: { "cache-control": "no-store" } });
 }
@@ -47,12 +44,9 @@ export async function POST(req: Request) {
   const uid = me.id;
   const left = me.mutedUntil ? Math.ceil((Date.parse(me.mutedUntil) - Date.now()) / 1000) : 0;
   if (left > 0) return fail(`You're timed out for ${left} more second${left === 1 ? "" : "s"}.`, 429, left);
-  if (Number(req.headers.get("content-length") || 0) > MAX_BODY) return fail("That message is too long.", 413);
-
-  let raw: { messages?: unknown; pin?: unknown };
-  try { const t = await req.text(); if (t.length > MAX_BODY) return fail("That message is too long.", 413); raw = JSON.parse(t); }
-  catch { return fail("Bad request.", 400); }
-
+  const parsed = await readJson<{ messages?: unknown; pin?: unknown }>(req, ASK_BYTES);
+  if (!parsed.ok) return parsed.res;
+  const raw = parsed.data;
   const cleaned = cleanTurns(raw?.messages);
   // A regex hit alone is just a refusal: the patterns can misfire on normal questions, so they never add a strike or
   // a timeout. The model still answers everything else under the SECURITY rules, and chat messages that try to steer
@@ -61,6 +55,13 @@ export async function POST(req: Request) {
   const turns = cleaned.turns;
 
   const check = checkText(turns.at(-1)!.content, { allowContact: true });
+  if (check.selfHarm) {
+    try { await escalateSelfHarm(uid); }
+    catch {
+      incident("safety_report");
+      return fail("We couldn’t alert staff. Please reach out to a trusted adult now.", 503);
+    }
+  }
   if (!check.ok) return fail(check.reason ?? "That message isn't allowed.", 400);
 
   // Per-instance checks (burst gap, one stream per user, concurrency, injection lockout)…
@@ -74,23 +75,23 @@ export async function POST(req: Request) {
     [`ai:ip:h:${ip}`, LIMITS.aiIpPerHour, 3600],
     ["ai:global:m", LIMITS.aiGlobalPerMin, 60],
     ["ai:global:d", LIMITS.aiGlobalPerDay, 86400],
-  ]);
+  ], true);
+  if (!lim.ok && lim.unavailable) { gate.release(); return fail("Help is temporarily unavailable. Try again soon.", 503, lim.retryAfter); }
   if (!lim.ok) { gate.release(); return fail("You've asked a lot of questions. Take a breather and try again soon.", 429, lim.retryAfter); }
 
-  // Staff flag runs after the response starts, so it never delays the answer.
-  if (check.selfHarm) after(() => escalateSelfHarm(uid));
-
   const enc = new TextEncoder();
-  const signal = AbortSignal.any([req.signal, AbortSignal.timeout(STREAM_MAX_MS)]);
+  const stop = new AbortController();
+  const signal = AbortSignal.any([req.signal, stop.signal, AbortSignal.timeout(STREAM_MAX_MS)]);
+  signal.addEventListener("abort", gate.release, { once: true });
   const body = new ReadableStream({
     async start(ctl) {
       const send = (e: object) => { try { ctl.enqueue(enc.encode(`data: ${JSON.stringify(e)}\n\n`)); } catch {} };
       if (check.selfHarm) send({ type: "notice", text: "**If you're struggling, you're not alone.** Call or text **988** or text **HOME** to **741741** — free, 24/7. Talking to a trusted adult can help too.\n\n" });
       try { for await (const e of route(turns, signal, typeof raw.pin === "string" ? raw.pin.slice(0, 40) : undefined)) send(e); }
-      catch (e) { send({ type: "error", message: "Something broke. Try again." }); console.error(`[ask] stream failed: ${(e as Error).message}`); }
-      finally { gate.release(); try { ctl.close(); } catch {} }
+      catch { if (!signal.aborted) { incident("ai_failed"); send({ type: "error", message: "Something broke. Try again." }); } }
+      finally { signal.removeEventListener("abort", gate.release); gate.release(); try { ctl.close(); } catch {} }
     },
-    cancel() { gate.release(); },
+    cancel() { stop.abort(); gate.release(); },
   });
   return new Response(body, { headers: { "content-type": "text/event-stream", "cache-control": "no-cache, no-transform", "x-content-type-options": "nosniff" } });
 }

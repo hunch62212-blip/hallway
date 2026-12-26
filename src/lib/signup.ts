@@ -10,6 +10,8 @@ export function ageFrom(birthdate: string, today = new Date()) {
 }
 export function validateSignup(s: { username: string; display_name: string; birthdate: string }): string | null {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(s.birthdate)) return "Enter your birthday.";
+  const birth = new Date(s.birthdate + "T00:00:00Z");
+  if (!Number.isFinite(birth.getTime()) || birth.toISOString().slice(0, 10) !== s.birthdate) return "Enter a real birthday.";
   const age = ageFrom(s.birthdate);
   if (Number.isNaN(age) || age > 100) return "Enter a real birthday.";
   if (age < MIN_AGE) return "UNDER_13";

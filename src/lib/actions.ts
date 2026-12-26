@@ -21,7 +21,7 @@ export type Action =
   | { type: "channel.delete"; channel_id: string }
   | { type: "member.role"; server_id: string; user_id: string; role: Role }
   | { type: "member.kick"; server_id: string; user_id: string }
-  | { type: "message.send"; channel_id?: string; convo_id?: string; content: string; reply_to?: string | null; thread_root?: string | null; image_url?: string | null; poll?: Poll | null }
+  | { type: "message.send"; client_id?: string; channel_id?: string; convo_id?: string; content: string; reply_to?: string | null; thread_root?: string | null; image_url?: string | null; poll?: Poll | null }
   | { type: "message.edit"; message_id: string; content: string }
   | { type: "message.delete"; message_id: string }
   | { type: "message.pin"; message_id: string; pinned: boolean }
@@ -36,7 +36,7 @@ export type Action =
   | { type: "read.mark"; target_id: string }
   | { type: "watch.update"; room_id: string; op: WatchOp }
   | { type: "admin.report"; report_id: string; status: "resolved" | "dismissed" }
-  | { type: "admin.image"; message_id: string; approve: boolean; note?: string }
+  | { type: "admin.image"; message_id: string; approve: boolean; preserve?: boolean; note?: string }
   | { type: "admin.ban"; user_id: string; banned: boolean }
   | { type: "admin.mute"; user_id: string; seconds: number }
   | { type: "admin.kick"; user_id: string }
@@ -57,7 +57,7 @@ export type WatchOp =
 /** What the word filter stopped. Server-only: the route logs it for admins and strips it before replying. */
 export interface Blocked { content: string; category: string; term: string }
 /** `timeout` = seconds the sender was just timed out for; the app shows a popup. */
-export interface ActionResult { ok: boolean; error?: string; id?: string; warning?: string; blocked?: Blocked; timeout?: number;
+export interface ActionResult { ok: boolean; duplicate?: boolean; error?: string; id?: string; warning?: string; blocked?: Blocked; timeout?: number;
   /** Server-only: storage path of an image whose message was just deleted. The route removes the file and strips this. */
   removedImage?: string }
 
@@ -120,8 +120,11 @@ async function autoReport(repo: Repo, target_type: Report["target_type"], target
  *  Never shortens a longer timeout an admin already set. */
 async function block(repo: Repo, me: Profile, text: string, o: { reason: string; seconds: number; category: string; term: string; report?: string }): Promise<never> {
   const until = new Date(Date.now() + o.seconds * 1000).toISOString();
-  await repo.update("profiles", { id: me.id }, { strikes: me.strikes + 1, ...(!me.muted_until || me.muted_until < until ? { muted_until: until } : {}) });
-  if (o.report) await autoReport(repo, "user", me.id, o.report, "critical");
+  if (repo.tx) await repo.tx.strike(me.id, until, o.report);
+  else {
+    await repo.update("profiles", { id: me.id }, { strikes: me.strikes + 1, ...(!me.muted_until || me.muted_until < until ? { muted_until: until } : {}) });
+    if (o.report) await autoReport(repo, "user", me.id, o.report, "critical");
+  }
   const err = new ActionError(o.reason);
   err.blocked = { content: text.slice(0, 4000), category: o.category, term: o.term };
   err.timeout = o.seconds;
@@ -197,6 +200,10 @@ async function validateContent(repo: Repo, me: Profile, o: { content: string; te
     if (/@everyone|@here/.test(o.content) && ROLE_RANK[role] < 1 && !me.is_admin) fail("Only moderators can ping everyone.");
     return { ch, role };
   })() : (async () => {
+    if (repo.tx) {
+      if (!(await repo.tx.dmAllowed(me.id, o.convo_id!))) fail("This conversation is unavailable.");
+      return null;
+    }
     const members = await repo.find("convo_members", { convo_id: o.convo_id! });
     if (!members.some((m) => m.user_id === me.id)) fail("You're not in this conversation.");
     const blocked = await Promise.all(members.filter((m) => m.user_id !== me.id).map((x) => blockedEither(repo, me.id, x.user_id)));
@@ -221,7 +228,7 @@ const CHANNEL_KEYS = ["name", "topic", "slowmode_seconds", "category", "mod_only
 async function canSeeMessage(repo: Repo, me: Profile, message_id: string) {
   const m = await repo.one("messages", { id: message_id }) ?? fail("Message not found.");
   if (m.channel_id) await canSeeChannel(repo, me, m.channel_id);
-  else if (!me.is_admin && !(await repo.one("convo_members", { convo_id: m.convo_id ?? "", user_id: me.id }))) fail("Message not found.");
+  else if (!(await repo.one("convo_members", { convo_id: m.convo_id ?? "", user_id: me.id }))) fail("Message not found.");
   return m;
 }
 
@@ -234,8 +241,25 @@ function cleanName(s: string, max = 32) {
 async function canSeeChannel(repo: Repo, me: Profile, channel_id: string) {
   const ch = await repo.one("channels", { id: channel_id }) ?? fail("Channel not found.");
   const role = await roleIn(repo, ch.server_id, me.id);
-  if (!role && !me.is_admin) fail("Join this server first.");
+  if (!role) fail("Join this server first.");
   return { ch, role: role ?? "member" as Role };
+}
+
+type SafetyFlag = { reason: string; severity: Report["severity"] };
+function safetyFlags(c: ReturnType<typeof checkText>, unchecked: boolean) {
+  const flags: SafetyFlag[] = [];
+  if (c.risk) flags.push({ reason: `Possible risk: ${c.risk}`, severity: "high" });
+  if (c.selfHarm) flags.push({ reason: "Possible self-harm — check in with this student", severity: "critical" });
+  if (unchecked) flags.push({ reason: `Held text (${c.review?.cat}) requires a human review`, severity: c.review?.cat === "minors" ? "high" : "normal" });
+  return { flags, support: !!c.selfHarm };
+}
+
+async function finishDemoMessage(repo: Repo, id: string, safety: ReturnType<typeof safetyFlags>) {
+  for (const flag of safety.flags) {
+    if (!(await repo.one("reports", { target_type: "message", target_id: id, reason: flag.reason, status: "open", auto: true })))
+      await autoReport(repo, "message", id, flag.reason, flag.severity);
+  }
+  return { ok: true, id, warning: safety.support ? "selfharm" : undefined };
 }
 
 async function handle(repo: Repo, me: Profile, a: Action): Promise<ActionResult | void> {
@@ -260,6 +284,7 @@ async function handle(repo: Repo, me: Profile, a: Action): Promise<ActionResult 
         owner_id: me.id, visibility: a.visibility, tags: a.tags.slice(0, 4), featured: false, created_at: now(),
       };
       if (s.description || s.tags.length) await textOrStrike(repo, me, [s.description, ...s.tags].join("\n"));
+      if (repo.tx) return repo.tx.community(me.id, a.type, s);
       await repo.insert("servers", s);
       await repo.insert("members", { id: uid(), server_id: s.id, user_id: me.id, role: "owner", joined_at: now(), nickname: null });
       const ch = (name: string, kind: "text" | "watch", category: string, position: number, topic: string, mod_only = false): Channel =>
@@ -278,12 +303,14 @@ async function handle(repo: Repo, me: Profile, a: Action): Promise<ActionResult 
       if (p.description !== undefined) p.description = p.description.slice(0, 200);
       if (p.name !== undefined) p.name = cleanName(p.name, 40);
       if (p.description || p.tags?.length) await textOrStrike(repo, me, [p.description ?? "", ...(p.tags ?? [])].join("\n"));
+      if (repo.tx) return repo.tx.manage(me.id, a.type, a.server_id, p);
       await repo.update("servers", { id: a.server_id }, p);
       await audit(repo, me, "server.update", a.server_id, Object.keys(p).join(","));
       return;
     }
     case "server.delete": {
       await need(repo, a.server_id, me, "owner");
+      if (repo.tx) return repo.tx.manage(me.id, a.type, a.server_id);
       for (const c of await repo.find("channels", { server_id: a.server_id })) {
         await repo.remove("messages", { channel_id: c.id });
         await repo.remove("watch_rooms", { id: c.id });
@@ -292,6 +319,7 @@ async function handle(repo: Repo, me: Profile, a: Action): Promise<ActionResult 
       await repo.remove("members", { server_id: a.server_id });
       await repo.remove("invites", { server_id: a.server_id });
       await repo.remove("servers", { id: a.server_id });
+      await audit(repo, me, a.type, a.server_id);
       return;
     }
     case "server.join": {
@@ -299,6 +327,7 @@ async function handle(repo: Repo, me: Profile, a: Action): Promise<ActionResult 
       if (await roleIn(repo, s.id, me.id)) return { ok: true, id: s.id };
       if (s.visibility === "private") fail("This server is invite-only.");
       if (s.visibility === "friends" && !(await areFriends(repo, me.id, s.owner_id))) fail("Only friends of the owner can join.");
+      if (repo.tx) return joinLive(repo, me, a.type, { server_id: s.id });
       await join(repo, me, s.id);
       return { ok: true, id: s.id };
     }
@@ -320,6 +349,7 @@ async function handle(repo: Repo, me: Profile, a: Action): Promise<ActionResult 
     }
     case "invite.use": {
       const code = a.code.trim().toLowerCase().replace(/.*\//, "");
+      if (repo.tx) return joinLive(repo, me, a.type, { code });
       let inv = await repo.one("invites", { code }) ?? fail("That invite is invalid.");
       if (inv.expires_at && inv.expires_at < now()) fail("That invite has expired.");
       if (await roleIn(repo, inv.server_id, me.id)) return { ok: true, id: inv.server_id };
@@ -357,16 +387,19 @@ async function handle(repo: Repo, me: Profile, a: Action): Promise<ActionResult 
       if (p.category !== undefined) p.category = cleanName(p.category || "Hangout", 24);
       if (p.name !== undefined) p.name = channelName(p.name);
       if (p.topic) await textOrStrike(repo, me, p.topic);
+      if (repo.tx) return repo.tx.manage(me.id, a.type, ch.id, p);
       await repo.update("channels", { id: ch.id }, p);
-      await audit(repo, me, "channel.update", ch.id, JSON.stringify(p));
+      await audit(repo, me, "channel.update", ch.id, Object.keys(p).join(","));
       return;
     }
     case "channel.delete": {
       const ch = await repo.one("channels", { id: a.channel_id }) ?? fail("Channel not found.");
       await need(repo, ch.server_id, me, "admin");
+      if (repo.tx) return repo.tx.manage(me.id, a.type, ch.id);
       await repo.remove("messages", { channel_id: ch.id });
       await repo.remove("watch_rooms", { id: ch.id }); // a watch channel's room shares its id
       await repo.remove("channels", { id: ch.id });
+      await audit(repo, me, a.type, ch.id);
       return;
     }
     case "member.role": {
@@ -376,6 +409,7 @@ async function handle(repo: Repo, me: Profile, a: Action): Promise<ActionResult 
       if (!me.is_admin && ROLE_RANK[a.role] >= ROLE_RANK[mine]) fail("You can only assign roles below your own.");
       // Same rule as kicking: an admin can step down, but can't change someone of equal or higher rank.
       if (!me.is_admin && a.user_id !== me.id && ROLE_RANK[theirs] >= ROLE_RANK[mine]) fail("You can't change the role of someone with an equal or higher role.");
+      if (repo.tx) return repo.tx.manage(me.id, a.type, a.user_id, { server_id: a.server_id, role: a.role });
       await repo.update("members", { server_id: a.server_id, user_id: a.user_id }, { role: a.role });
       await audit(repo, me, "member.role", a.user_id, a.role);
       return;
@@ -384,12 +418,17 @@ async function handle(repo: Repo, me: Profile, a: Action): Promise<ActionResult 
       const mine = await need(repo, a.server_id, me, "mod");
       const theirs = await roleIn(repo, a.server_id, a.user_id) ?? fail("Not a member.");
       if (!me.is_admin && ROLE_RANK[theirs] >= ROLE_RANK[mine]) fail("You can't kick someone with an equal or higher role.");
+      if (repo.tx) return repo.tx.manage(me.id, a.type, a.user_id, { server_id: a.server_id });
       await repo.remove("members", { server_id: a.server_id, user_id: a.user_id });
       await audit(repo, me, "member.kick", a.user_id, a.server_id);
       return;
     }
 
     case "message.send": {
+      if (a.client_id) {
+        const previous = await repo.one("messages", { author_id: me.id, client_id: a.client_id });
+        if (previous) return { ok: true, id: previous.id, duplicate: true, warning: checkText(previous.content).selfHarm ? "selfharm" : undefined };
+      }
       // Exactly one destination: validateContent only checks access to the channel when both are given.
       if (a.channel_id && a.convo_id) fail("Pick one place to send this.");
       const content = a.content.trim().slice(0, MAX_MESSAGE);
@@ -424,13 +463,11 @@ async function handle(repo: Repo, me: Profile, a: Action): Promise<ActionResult 
         image_note: null, poll: a.poll ? { question: a.poll.question.slice(0, 140), options: a.poll.options.slice(0, 6).map((o) => o.slice(0, 60)) } : null,
         system: false,
       };
-      await repo.insert("messages", m);
-      await Promise.all([
-        check.risk && autoReport(repo, "message", m.id, `Possible risk: ${check.risk}`, "high"),
-        check.selfHarm && autoReport(repo, "message", m.id, "Possible self-harm — check in with this student", "critical"),
-        unreviewed && autoReport(repo, "message", m.id, `Held word "${check.review?.term}" (${check.review?.cat}); AI moderation is off, needs a human look`, check.review?.cat === "minors" ? "high" : "normal"),
-      ]);
-      return { ok: true, id: m.id, warning: check.selfHarm ? "selfharm" : undefined };
+      const safety = safetyFlags(check, unreviewed);
+      const client_id = a.client_id ?? uid();
+      if (repo.tx) return repo.tx.message(me.id, a.type, { message: m, client_id, ...safety });
+      await repo.insert("messages", { ...m, client_id });
+      return finishDemoMessage(repo, m.id, safety);
     }
     case "message.edit": {
       const m = await repo.one("messages", { id: a.message_id }) ?? fail("Message not found.");
@@ -443,15 +480,19 @@ async function handle(repo: Repo, me: Profile, a: Action): Promise<ActionResult 
       const { check, where } = await validateContent(repo, me, { content, text: content, channel_id: m.channel_id, convo_id: m.convo_id });
       await where;
       const unreviewed = await judgeHeld(repo, me, content, check);
-      await repo.update("messages", { id: m.id }, { content, edited_at: now() });
-      if (check.risk) await autoReport(repo, "message", m.id, `Possible risk (edited): ${check.risk}`, "high");
-      if (unreviewed) await autoReport(repo, "message", m.id, `Held word "${check.review?.term}" (edited); AI moderation is off, needs a human look`, "normal");
-      return;
+      const safety = safetyFlags(check, unreviewed);
+      if (repo.tx) return repo.tx.message(me.id, a.type, { id: m.id, content, ...safety });
+      if (!(await cas(repo, "messages", { id: m.id, author_id: me.id, deleted: false }, { content, edited_at: now() })))
+        fail("That message was deleted.");
+      return finishDemoMessage(repo, m.id, safety);
     }
     case "message.delete": {
       const m = await repo.one("messages", { id: a.message_id }) ?? fail("Message not found.");
       if (m.author_id !== me.id) {
-        if (!m.channel_id) fail("You can only delete your own messages.");
+        if (!m.channel_id) {
+          if (me.is_admin && repo.tx) return repo.tx.manage(me.id, a.type, m.id);
+          return fail("You can only delete your own messages.");
+        }
         const ch = await repo.one("channels", { id: m.channel_id! }) ?? fail("Channel not found.");
         const mine = await need(repo, ch.server_id, me, "mod");
         if (!me.is_admin) {
@@ -459,8 +500,9 @@ async function handle(repo: Repo, me: Profile, a: Action): Promise<ActionResult 
           const [theirs, author] = await Promise.all([roleIn(repo, ch.server_id, m.author_id), repo.one("profiles", { id: m.author_id })]);
           if (author?.is_admin || (theirs && ROLE_RANK[theirs] >= ROLE_RANK[mine])) fail("You can't delete messages from someone with an equal or higher role.");
         }
-        await audit(repo, me, "message.delete", m.id, m.content.slice(0, 80));
+        if (!repo.tx) await audit(repo, me, "message.delete", m.id);
       }
+      if (repo.tx) return repo.tx.manage(me.id, a.type, m.id);
       // The route deletes the stored file. Images the agent rejected as minor_safety are kept for legal preservation,
       // and so is their path, so the same file can't be posted again.
       const keep = m.image_status === "rejected" && (m.image_note ?? "").startsWith("minor_safety");
@@ -469,8 +511,9 @@ async function handle(repo: Repo, me: Profile, a: Action): Promise<ActionResult 
     }
     case "message.pin": {
       const m = await repo.one("messages", { id: a.message_id }) ?? fail("Message not found.");
-      if (m.channel_id) { const ch = await repo.one("channels", { id: m.channel_id }); await need(repo, ch!.server_id, me, "mod"); }
+      if (m.channel_id) { const { ch } = await canSeeChannel(repo, me, m.channel_id); await need(repo, ch.server_id, me, "mod"); }
       else if (!(await repo.one("convo_members", { convo_id: m.convo_id ?? "", user_id: me.id }))) fail("Not allowed.");
+      if (repo.tx) return repo.tx.manage(me.id, a.type, m.id, { pinned: a.pinned });
       await repo.update("messages", { id: m.id }, { pinned: a.pinned });
       return;
     }
@@ -489,6 +532,7 @@ async function handle(repo: Repo, me: Profile, a: Action): Promise<ActionResult 
     case "poll.vote": {
       const pm = await canSeeMessage(repo, me, a.message_id);
       if (!pm.poll || !Number.isInteger(a.option) || a.option < 0 || a.option >= pm.poll.options.length) fail("Invalid vote.");
+      if (repo.tx) return repo.tx.vote(me.id, a.message_id, a.option);
       await repo.remove("poll_votes", { message_id: a.message_id, user_id: me.id });
       await repo.insert("poll_votes", { id: uid(), message_id: a.message_id, user_id: me.id, option: a.option });
       return;
@@ -533,6 +577,7 @@ async function handle(repo: Repo, me: Profile, a: Action): Promise<ActionResult 
       const ids = [...new Set(a.user_ids.filter((x) => x !== me.id))];
       if (!ids.length) fail("Pick someone to message.");
       if (ids.length > 9) fail("Group DMs can have up to 10 people.");
+      if (repo.tx) return repo.tx.community(me.id, a.type, { user_ids: ids, name: a.name ? cleanName(a.name) : null });
       // Every recipient's checks run at once instead of one query after another.
       const info = await Promise.all(ids.map(async (id) => {
         const [p, blocked, friends] = await Promise.all([repo.one("profiles", { id }), blockedEither(repo, me.id, id), areFriends(repo, me.id, id)]);
@@ -559,6 +604,12 @@ async function handle(repo: Repo, me: Profile, a: Action): Promise<ActionResult 
     }
 
     case "report.create": {
+      if (a.target_type === "message") await canSeeMessage(repo, me, a.target_id);
+      if (a.target_type === "user" && !(await repo.one("profiles", { id: a.target_id }))) fail("User not found.");
+      if (a.target_type === "server") {
+        const s = await repo.one("servers", { id: a.target_id });
+        if (!s || (s.visibility === "private" && !(await roleIn(repo, s.id, me.id)))) fail("Server not found.");
+      }
       const recent = await repo.since("reports", { reporter_id: me.id }, "created_at", new Date(Date.now() - 3600_000).toISOString());
       if (recent.length >= 20) fail("You've sent a lot of reports. A moderator will get to them soon.");
       const critical = /child|minor|underage|groom|exploit|self-harm/i.test(a.reason);
@@ -570,6 +621,7 @@ async function handle(repo: Repo, me: Profile, a: Action): Promise<ActionResult 
       return;
     }
     case "read.mark": {
+      if (repo.tx) return repo.tx.mark(me.id, a.target_id);
       const ex = await repo.one("read_marks", { user_id: me.id, target_id: a.target_id });
       if (ex) await repo.update("read_marks", { id: ex.id }, { last_read_at: now() });
       else await repo.insert("read_marks", { id: uid(), user_id: me.id, target_id: a.target_id, last_read_at: now() });
@@ -585,9 +637,27 @@ async function handle(repo: Repo, me: Profile, a: Action): Promise<ActionResult 
         if (isOwner(t.id) && a.user_id !== me.id) fail("That account is an owner and can't be touched.");
         if (t.is_admin && a.type !== "admin.grant" && a.user_id !== me.id && !isOwner(me.id)) fail("Only an owner can act on another admin.");
       }
+      if (a.type === "admin.grant" && !isOwner(me.id)) fail("Only an owner can grant or remove admin.");
+      if (repo.tx) {
+        switch (a.type) {
+          case "admin.image": {
+            const m = await repo.one("messages", { id: a.message_id, deleted: false, image_status: "pending" });
+            if (!m?.image_url) return fail("This image has already been reviewed or removed.");
+            return repo.tx.image(me.id, { ...a, path: m.image_url });
+          }
+          case "admin.report": return repo.tx.manage(me.id, a.type, a.report_id, { status: a.status });
+          case "admin.ban": return repo.tx.manage(me.id, a.type, a.user_id, { banned: a.banned });
+          case "admin.mute": return repo.tx.manage(me.id, a.type, a.user_id, { muted_until: a.seconds ? new Date(Date.now() + a.seconds * 1000).toISOString() : null });
+          case "admin.kick": return repo.tx.manage(me.id, a.type, a.user_id);
+          case "admin.grant": return repo.tx.manage(me.id, a.type, a.user_id, { admin: a.admin });
+          case "admin.feature": return repo.tx.manage(me.id, a.type, a.server_id, { featured: a.featured });
+        }
+      }
       if (a.type === "admin.report") await repo.update("reports", { id: a.report_id }, { status: a.status, resolved_by: me.id });
       if (a.type === "admin.image") {
-        await repo.update("messages", { id: a.message_id }, { image_status: a.approve ? "approved" : "rejected", image_note: a.note ?? null }); // the path stays on a rejected message so the file can't be reposted; it is never shown
+        if (!(await cas(repo, "messages", { id: a.message_id, deleted: false, image_status: "pending" },
+          { image_status: a.approve && !a.preserve ? "approved" : "rejected", image_note: a.preserve ? "minor_safety" : null })))
+          fail("This image has already been reviewed or removed.");
       }
       if (a.type === "admin.ban") await repo.update("profiles", { id: a.user_id }, { banned: a.banned });
       if (a.type === "admin.mute") await repo.update("profiles", { id: a.user_id }, { muted_until: a.seconds ? new Date(Date.now() + a.seconds * 1000).toISOString() : null });
@@ -605,6 +675,19 @@ async function handle(repo: Repo, me: Profile, a: Action): Promise<ActionResult 
 
 async function join(repo: Repo, me: Profile, server_id: string) {
   await repo.insert("members", { id: uid(), server_id, user_id: me.id, role: "member", joined_at: now(), nickname: null });
+  await welcome(repo, me, server_id);
+}
+
+async function joinLive(repo: Repo, me: Profile, operation: string, data: object) {
+  const result = await repo.tx!.community(me.id, operation, data);
+  if (result.ok && result.joined && result.id) {
+    // A failed optional greeting cannot undo the committed join.
+    await welcome(repo, me, result.id).catch(() => {});
+  }
+  return result;
+}
+
+async function welcome(repo: Repo, me: Profile, server_id: string) {
   const first = (await repo.find("channels", { server_id })).filter((c) => c.kind === "text" && !c.mod_only).sort((x, y) => x.position - y.position)[0];
   if (!first) return;
   // Leave-and-rejoin spam: only one "joined the server" line per person per day.

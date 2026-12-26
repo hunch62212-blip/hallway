@@ -1,3 +1,4 @@
+import { byTime } from "./live-data";
 import type { DB, Profile, Message, Channel, Role } from "./types";
 
 export type Presence = "online" | "idle" | "dnd" | "offline";
@@ -33,7 +34,7 @@ export function roomMessages(db: DB, me: Profile, room: { channel_id?: string; c
     .filter((m) => (room.channel_id ? m.channel_id === room.channel_id : m.convo_id === room.convo_id)
       && (threadRoot ? m.thread_root === threadRoot || m.id === threadRoot : !m.thread_root)
       && !blocked.has(m.author_id))
-    .sort((a, b) => a.created_at.localeCompare(b.created_at));
+    .sort(byTime);
 }
 export function lastRead(db: DB, me: Profile, target: string) {
   return db.read_marks.find((r) => r.user_id === me.id && r.target_id === target)?.last_read_at ?? "";
@@ -58,11 +59,27 @@ export function serverUnread(db: DB, me: Profile, server_id: string) {
 }
 
 export function myConvos(db: DB, me: Profile) {
-  const mine = new Set(db.convo_members.filter((m) => m.user_id === me.id).map((m) => m.convo_id));
-  return db.convos.filter((c) => mine.has(c.id)).map((c) => {
-    const others = db.convo_members.filter((m) => m.convo_id === c.id && m.user_id !== me.id).map((m) => byId(db, m.user_id)).filter(Boolean) as Profile[];
-    const last = db.messages.filter((m) => m.convo_id === c.id).reduce<Message | null>((a, m) => (!a || m.created_at > a.created_at ? m : a), null);
-    return { convo: c, others, last, name: c.name || others.map((o) => o.display_name).join(", ") || "Just you" };
+  const mine = new Set<string>();
+  const profiles = new Map(db.profiles.map(p => [p.id,p]));
+  const participants = new Map<string, Profile[]>();
+  const newest = new Map<string, Message>();
+  const blocked = blockedIds(db,me);
+  for (const member of db.convo_members) {
+    if (member.user_id === me.id) { mine.add(member.convo_id); continue; }
+    const profile = profiles.get(member.user_id);
+    if (profile) {
+      const others = participants.get(member.convo_id) ?? [];
+      others.push(profile); participants.set(member.convo_id,others);
+    }
+  }
+  for (const m of db.messages) {
+    if (!m.convo_id || m.deleted || blocked.has(m.author_id)) continue;
+    const previous = newest.get(m.convo_id);
+    if (!previous || byTime(m,previous)>0) newest.set(m.convo_id,m);
+  }
+  return db.convos.filter(c => mine.has(c.id)).map(c => {
+    const others = participants.get(c.id) ?? [], last = newest.get(c.id) ?? null;
+    return { convo: c, others, last, name: c.name || others.map(o => o.display_name).join(", ") || "Participant unavailable" };
   }).sort((a, b) => (b.last?.created_at ?? b.convo.created_at).localeCompare(a.last?.created_at ?? a.convo.created_at));
 }
 

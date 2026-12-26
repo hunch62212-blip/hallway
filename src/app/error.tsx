@@ -1,5 +1,7 @@
 "use client";
-export default function Error({ reset }: { error: Error; reset: () => void }) {
+import { useEffect } from "react";
+export default function Error({ error, reset }: { error: Error; reset: () => void }) {
+  useEffect(() => { void fetch("/api/client-error", { method: "POST", keepalive: true }).catch(() => {}); }, [error]);
   return (
     <main role="alert" className="min-h-screen grid place-items-center p-6"><div className="max-w-sm">
       <p className="label mb-2">Something tripped</p>

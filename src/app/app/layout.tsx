@@ -12,7 +12,7 @@ import { TimeoutPopup } from "@/components/timeout-popup";
 function Gate({ children }: { children: React.ReactNode }) {
   const { b, me } = useStore();
   const router = useRouter();
-  useEffect(() => { if (b.ready && !me) router.replace("/login"); }, [b.ready, me, router]);
+  useEffect(() => { if (b.ready && !b.loadError && !me) router.replace(b.meId ? "/join" : "/login"); }, [b.ready, b.loadError, b.meId, me, router]);
   if (!b.ready || !me) return <AppSkeleton />;
   if (me.banned) return (
     <div className="h-screen grid place-items-center p-6" role="alert"><div className="max-w-md">
@@ -21,7 +21,7 @@ function Gate({ children }: { children: React.ReactNode }) {
       <button className="btn btn-ghost mt-5" onClick={() => b.signOut()}>Log out</button>
     </div></div>
   );
-  return <>{children}</>;
+  return <div key={me.id} className="contents">{children}</div>;
 }
 
 export default function AppLayout({ children }: { children: React.ReactNode }) {

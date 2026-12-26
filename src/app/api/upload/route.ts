@@ -2,7 +2,8 @@ import { userFrom, profileOf, sbAdmin } from "@/lib/server/supabase";
 import { hit, tooMany, LIMITS } from "@/lib/server/ratelimit";
 import { json, readJson } from "@/lib/server/http";
 
-const MAX = 1_200_000; // bytes after client-side resize
+import { cleanJpeg, IMAGE_MAX_BYTES as MAX } from "@/lib/server/image";
+import { incident } from "@/lib/server/events";
 
 export async function POST(req: Request) {
   const uid = await userFrom(req);
@@ -17,9 +18,13 @@ export async function POST(req: Request) {
   if (!m) return json({ error: "Only images can be shared." }, 400);
   const bytes = Buffer.from(m[1], "base64");
   if (bytes.length > MAX) return json({ error: "Image too large." }, 413);
-  if (bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes[2] !== 0xff) return json({ error: "Not a JPEG." }, 400);
+  const jpeg = await cleanJpeg(bytes);
+  if (!jpeg) return json({ error: "Use a valid JPEG under 16 megapixels." }, 400);
   const path = `pending/${uid}/${crypto.randomUUID()}.jpg`;
-  const { error } = await sbAdmin().storage.from("chat-images").upload(path, bytes, { contentType: "image/jpeg" });
-  if (error) { console.error(`[upload] storage error: ${error.message}`); return json({ error: "Upload failed. Try again." }, 500); }
+  const sb = sbAdmin();
+  const { error: reservation } = await sb.from("hallway_assets").insert({ path, owner_id: uid });
+  if (reservation) { incident("storage_failed", reservation.code); return json({ error: "Upload unavailable." }, 503); }
+  const { error } = await sb.storage.from("chat-images").upload(path, jpeg, { contentType: "image/jpeg" });
+  if (error) { incident("storage_failed"); return json({ error: "Upload failed. Try again." }, 500); }
   return json({ path });
 }

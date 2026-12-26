@@ -26,6 +26,7 @@ export interface Convo { id: ID; is_group: boolean; name: string | null; created
 export interface ConvoMember { id: ID; convo_id: ID; user_id: ID; }
 export interface Poll { question: string; options: string[]; }
 export interface Message {
+  client_id?: ID | null;
   id: ID; channel_id: ID | null; convo_id: ID | null; author_id: ID; content: string;
   reply_to: ID | null; thread_root: ID | null; created_at: string; edited_at: string | null;
   deleted: boolean; pinned: boolean; image_url: string | null; image_status: ImageStatus | null;

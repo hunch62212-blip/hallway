@@ -12,12 +12,13 @@ import type { Profile } from "@/lib/types";
 
 export default function DM({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
-  const { b, db, me } = useStore();
+  const { b, db, me, version } = useStore();
   const [card, setCard] = useState<string | null>(null);
   const [watch, setWatch] = useState(false);
-  const c = useMemo(() => me ? myConvos(db, me).find((x) => x.convo.id === id) : undefined, [db, me, id]);
+  const c = useMemo(() => me ? myConvos(db, me).find((x) => x.convo.id === id) : undefined, [db, me, id, version]); // eslint-disable-line react-hooks/exhaustive-deps
   if (!me || !c) return <Frame sidebar={<HomeSidebar />}><Empty title="Hmm." body="This conversation doesn't exist or you're not in it." /></Frame>;
   const other = c.others[0];
+  if (!other) return <Frame sidebar={<HomeSidebar />}><Empty title="Participant unavailable" body={b.loadError ? "Couldn’t load the participants. Retry the connection." : "There’s nobody else in this conversation right now."} /></Frame>;
   const blocked = !c.convo.is_group && other && db.blocks.some((x) => (x.blocker_id === me.id && x.blocked_id === other.id) || (x.blocker_id === other.id && x.blocked_id === me.id));
   const header = (
     <div className="h-12 shrink-0 px-3 sm:px-4 flex items-center gap-2.5 border-b border-line">

@@ -6,12 +6,15 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint",
+    "lint": "eslint src tests scripts next.config.ts vitest.config.mts eslint.config.mjs",
     "dev:ai": "set -a; for f in gemini-hallway gemini-mod groq openrouter; do [ -f ~/.claude/secrets/$f.env ] && . ~/.claude/secrets/$f.env; done; GEMINI_API_KEY=${GEMINI_API_KEY}; set +a; next dev",
     "dev:local": "set -a; . ~/.claude/secrets/supabase-local.env; for f in gemini-hallway gemini-mod groq openrouter; do [ -f ~/.claude/secrets/$f.env ] && . ~/.claude/secrets/$f.env; done; set +a; next dev -p 3211",
     "games": "node scripts/build-games.mjs",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit --incremental false",
+    "check": "npm run lint && npm run typecheck && npm test",
+    "test:db": "vitest run tests/database.test.ts",
+    "prebuild": "node scripts/check-env.mjs"
   },
   "dependencies": {
     "@supabase/ssr": "^0.12.7",
@@ -25,22 +28,28 @@
     "rehype-katex": "^7.0.1",
     "remark-math": "^6.0.0",
     "server-only": "^0.0.1",
-    "zod": "^4.6.7"
+    "zod": "^4.6.7",
+    "sharp": "^0.35.6"
   },
   "devDependencies": {
-    "@eslint/eslintrc": "^3",
     "@tailwindcss/postcss": "^4",
     "@types/node": "^24.19.4",
     "@types/react": "^19",
     "@types/react-dom": "^19",
-    "eslint": "^9",
-    "eslint-config-next": "15.5.29",
+    "eslint": "^10.17.0",
     "tailwindcss": "^4",
     "typescript": "^5",
-    "vitest": "^5.1.2"
+    "vitest": "^5.1.2",
+    "@next/eslint-plugin-next": "15.5.29",
+    "typescript-eslint": "^8.77.0",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "@electric-sql/pglite": "^0.6.4"
   },
   "overrides": {
     "postcss": "^8.5.34",
     "katex": "$katex"
+  },
+  "engines": {
+    "node": ">=22.13.0"
   }
 }

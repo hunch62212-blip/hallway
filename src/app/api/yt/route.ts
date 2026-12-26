@@ -1,4 +1,4 @@
-import { userFrom } from "@/lib/server/supabase";
+import { userFrom, profileOf } from "@/lib/server/supabase";
 import { hit, tooMany, LIMITS } from "@/lib/server/ratelimit";
 import { json, LIVE, DEMO_ALLOWED } from "@/lib/server/http";
 import { clientIp } from "@/lib/server/ai/guard";
@@ -69,6 +69,11 @@ export async function GET(req: Request) {
   if (LIVE) who = await userFrom(req);
   else who = DEMO_ALLOWED ? `ip:${clientIp(req)}` : null;
   if (!who) return json({ error: "Sign in first." }, 401);
+  if (LIVE) {
+    const profile = await profileOf(who).catch(() => undefined);
+    if (profile === undefined) return json({ error: "Profile service unavailable. Try again." }, 503);
+    if (!profile || profile.banned) return json({ error: "Active profile required." }, 403);
+  }
   const l = await hit(`yt:${who}`, LIMITS.ytPerHour, 3600);
   if (!l.ok) return tooMany(l.retryAfter);
 

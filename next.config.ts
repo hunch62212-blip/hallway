@@ -43,7 +43,7 @@ const nextConfig: NextConfig = {
   // Dell and Vercel must run the same commit: src/middleware.ts compares HALLWAY_BUILD before sending anyone to the Dell.
   // Their compiled files still differ slightly, so each has its own Next build id: if hosting switches while someone is
   // browsing, Next sees the new id and does a full page load instead of mixing the two.
-  env: { HALLWAY_BUILD: process.env.HALLWAY_BUILD ?? "dev" },
+  env: { NEXT_PUBLIC_ALLOW_DEMO_MODE: dev && process.env.ALLOW_DEMO_MODE === "1" ? "1" : "0", HALLWAY_BUILD: process.env.HALLWAY_BUILD ?? "dev" },
   ...(process.env.HALLWAY_BUILD ? { generateBuildId: () => process.env.HALLWAY_BUILD! + (process.env.HOME_NODE ? "-dell" : "") } : {}),
   ...(process.env.HOME_NODE ? { output: "standalone" as const } : {}),
   images: { unoptimized: true }, // next/image isn't used; this turns off the public /_next/image resizer

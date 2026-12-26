@@ -1,8 +1,21 @@
+import type { ActionResult } from "./actions";
 import type { DB, Table, Row } from "./types";
 
 /** Storage-agnostic table access. LocalRepo (browser demo) and SupabaseRepo (server) both implement it,
  *  so every rule in actions.ts is written exactly once. */
+/** Privileged operations are implemented by the live repository only. */
+export interface Transactions {
+  community(actor: string, operation: string, data: object): Promise<ActionResult & { joined?: boolean }>;
+  dmAllowed(actor: string, convo: string): Promise<boolean>;
+  message(actor: string, operation: string, data: object): Promise<ActionResult>;
+  manage(actor: string, operation: string, target: string, patch?: object): Promise<ActionResult>;
+  strike(actor: string, until: string, report?: string): Promise<void>;
+  image(actor: string, data: object): Promise<ActionResult>;
+  vote(actor: string, message: string, option: number): Promise<void>;
+  mark(actor: string, target: string): Promise<void>;
+}
 export interface Repo {
+  readonly tx?: Transactions;
   find<T extends Table>(t: T, match: Partial<Row<T>>): Promise<Row<T>[]>;
   one<T extends Table>(t: T, match: Partial<Row<T>>): Promise<Row<T> | null>;
   insert<T extends Table>(t: T, row: Row<T>): Promise<Row<T>>;

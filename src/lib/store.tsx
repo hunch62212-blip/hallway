@@ -5,6 +5,7 @@ import { emptyDB, type DB, type Message, type Profile, type Table } from "./type
 import { MemoryRepo } from "./repo";
 import { runAction, type Action, type ActionResult } from "./actions";
 import { seed, BOT_IDS } from "./seed";
+import { clearPrivateState, mergeRows, compactMessages, type Change, type PageRequest, type PageResult, readWithRetry } from "./live-data";
 import { validateSignup } from "./signup";
 
 export type Ephemeral =
@@ -18,6 +19,11 @@ export interface SignupInput { username: string; display_name: string; birthdate
 export interface Backend {
   mode: "demo" | "live";
   db: DB; version: number; meId: string | null; ready: boolean; online: Set<string>;
+  loadError?: string | null;
+  reconnects?: number;
+  threadCounts?: Record<string, number>;
+  fetchPage?(request: PageRequest, signal: AbortSignal): Promise<PageResult>;
+  fetchInvites?(server: string): Promise<void>;
   subscribe(fn: () => void): () => void;
   act(a: Action): Promise<ActionResult>;
   signUp(s: SignupInput): Promise<string | null>;
@@ -34,6 +40,8 @@ export interface Backend {
 
 abstract class Base {
   db: DB = emptyDB(); version = 0; meId: string | null = null; ready = false; online = new Set<string>();
+  loadError: string | null = null;
+  signalFailure() { this.ready = true; this.emit(); }
   protected listeners = new Set<() => void>();
   protected eph = new Set<(e: Ephemeral) => void>();
   protected lastSeen = new Map<string, number>();
@@ -181,7 +189,9 @@ class DemoBackend extends Base implements Backend {
 
 /* ───────────────────────────── Live backend (Supabase) ───────────────────────────── */
 const PROFILE_COLS = "id,username,display_name,bio,pronouns,avatar_color,banner_color,avatar_url,avatar_status,status,custom_status,dm_privacy,playing,created_at";
-const RELOAD_ON = new Set(["members", "convo_members", "friendships"]);
+const DIRECTORY: Table[] = ["profiles", "servers", "members", "channels", "convos", "convo_members", "friendships", "blocks", "watch_rooms", "read_marks", "messages"];
+const GROUPS: Table[] = ["servers", "channels", "members", "watch_rooms", "messages"];
+const DIRECT: Table[] = ["convos", "convo_members", "watch_rooms", "messages"];
 const REMEMBER_KEY = "hallway:remember", ALIVE_COOKIE = "hw_alive", REMEMBER_DAYS = 90;
 /** Private (RLS-checked) realtime channels. Needs supabase/sql/realtime_private.sql; set to "0" on a project without it. */
 const PRIVATE_RT = process.env.NEXT_PUBLIC_REALTIME_PRIVATE !== "0";
@@ -198,77 +208,261 @@ class LiveBackend extends Base implements Backend {
   private imgLoading = new Set<string>();
   private token = "";
   private reloadTimer: ReturnType<typeof setTimeout> | null = null;
+  private reloadTables = new Set<Table>();
+  private generation = 0;
+  private signingUp = false;
+  private lifetime = new AbortController();
+  private buffers = new Set<Change[]>();
+  private refresh: Promise<void> | null = null;
+  private connected = false;
+  private reconnectPending = false;
+  reconnects = 0;
+  threadCounts: Record<string, number> = {};
 
   async init() {
     const { createBrowserClient } = await import("@supabase/ssr");
     this.sb = createBrowserClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!);
-    // Check the stored login before listening, so a disallowed session never boots the app.
     let session = (await this.sb.auth.getSession()).data.session;
     if (session && !(await this.sessionAllowed(session.user.id))) { await this.sb.auth.signOut({ scope: "local" }); session = null; }
     this.token = session?.access_token ?? ""; this.meId = session?.user.id ?? null;
-    this.sb.auth.onAuthStateChange((_e, session) => {
-      const id = session?.user.id ?? null;
-      this.token = session?.access_token ?? "";
-      if (id !== this.meId) { this.meId = id; void this.boot(); }
+    this.sb.auth.onAuthStateChange((_event, next) => {
+      const id = next?.user.id ?? null;
+      this.token = next?.access_token ?? "";
+      if (id === this.meId) return;
+      this.meId = id;
+      this.reset();
+      // Supabase holds the auth lock while invoking this callback.
+      if (!this.signingUp) setTimeout(() => { if (id === this.meId) void this.boot(); }, 0);
     });
     await this.boot();
   }
-  private async boot() {
-    this.db = emptyDB();
-    if (this.meId) {
-      await this.finishPendingSignup();
-      await this.loadAll();
-      await this.listen();
-    } else if (this.presence_ch) { // signed out: leave presence and every room
-      this.presence_ch = null; this.presenceReady = false; this.tracked = false; this.online = new Set();
-      this.rooms.forEach((r) => { r.ch = null; });
-      await this.sb.removeAllChannels();
-    }
-    this.ready = true; this.emit();
+
+  private reset() {
+    ++this.generation;
+    this.lifetime.abort(); this.lifetime = new AbortController();
+    clearPrivateState(this.meId);
+    if (this.reloadTimer) clearTimeout(this.reloadTimer);
+    this.reloadTimer = null; this.reloadTables.clear(); this.refresh = null;
+    this.buffers.clear(); this.imgs.clear(); this.imgLoading.clear(); this.threadCounts = {};
+    this.presence_ch = null; this.presenceReady = false; this.tracked = false;
+    this.online = new Set(); this.connected = false; this.reconnectPending = false;
+    for (const room of this.rooms.values()) if (room.drop) clearTimeout(room.drop);
+    this.rooms.clear(); this.loadError = null;
+    this.db = emptyDB(); this.ready = false; this.emit();
   }
-  private async api(path: string, body?: unknown) {
-    const r = await fetch(path, { method: body ? "POST" : "GET", headers: { "content-type": "application/json", authorization: `Bearer ${this.token}` }, body: body ? JSON.stringify(body) : undefined });
+
+  private async boot() {
+    this.reset();
+    const epoch = this.generation;
+    try {
+      await this.sb.removeAllChannels();
+      if (epoch !== this.generation || !this.meId) return;
+      const deadline = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(20_000)]);
+      const me = await readWithRetry(async () => {
+        const r = await this.api("/api/me", undefined, deadline);
+        if (r.status !== 200 && r.status !== 404) throw new Error("Profile unavailable");
+        return r.status === 200 ? r.json as Profile : null;
+      }, deadline);
+      if (epoch !== this.generation || !me) return;
+      if (me.id !== this.meId) throw new Error("Account changed");
+      this.db.profiles = [me];
+      if (me.banned) return;
+      // Subscribe first. A late first subscription triggers another reconciliation.
+      const subscribed = this.listen(epoch);
+      await Promise.race([subscribed, new Promise(resolve => setTimeout(resolve, 2500))]);
+      if (epoch !== this.generation) return;
+      if (!this.connected) this.reconnectPending = true;
+      await this.snapshot(DIRECTORY, deadline);
+    } catch {
+      if (epoch === this.generation) this.loadError = "Couldn’t load your rooms. Check your connection and retry.";
+    } finally {
+      if (epoch === this.generation) { this.ready = true; this.emit(); }
+    }
+  }
+
+  private async api(path: string, body?: unknown, signal?: AbortSignal) {
+    const r = await fetch(path, {
+      method: body ? "POST" : "GET", headers: { "content-type": "application/json", ...this.authHeaders() },
+      body: body ? JSON.stringify(body) : undefined, cache: "no-store",
+      signal: AbortSignal.any([this.lifetime.signal, signal ?? AbortSignal.timeout(body ? 45_000 : 12_000)]),
+    });
     return { status: r.status, json: await r.json().catch(() => ({})) };
   }
-  private async loadAll() {
-    const tables: Table[] = ["servers", "members", "channels", "invites", "convos", "convo_members", "reactions", "poll_votes", "friendships", "blocks", "reports", "watch_rooms", "read_marks", "audit_log"];
-    const [profiles, messages, ...rest] = await Promise.all([
-      this.sb.from("profiles").select(PROFILE_COLS),
-      this.sb.from("messages").select("*").order("created_at", { ascending: false }).limit(1500),
-      ...tables.map((t) => this.sb.from(t).select("*")),
-    ]);
-    const db = emptyDB();
-    db.profiles = (profiles.data ?? []) as Profile[];
-    db.messages = ((messages.data ?? []) as Message[]).reverse();
-    tables.forEach((t, i) => { (db[t] as unknown[]) = rest[i].data ?? []; });
-    const me = await this.api("/api/me");
-    if (me.status === 200) db.profiles = [...db.profiles.filter((p) => p.id !== this.meId), me.json as Profile];
-    this.db = db; this.emit();
-  }
-  private scheduleReload() {
-    if (this.reloadTimer) clearTimeout(this.reloadTimer);
-    this.reloadTimer = setTimeout(() => void this.loadAll(), 400 + Math.random() * 900); // jitter: 30 clients shouldn't refetch in the same instant
-  }
-  private async listen() {
-    await this.sb.removeAllChannels(); // wait: channel(topic) would hand back a channel that's still closing
-    this.sb.channel("db", { config: { private: PRIVATE_RT } }).on("postgres_changes", { event: "*", schema: "public" }, (p) => {
-      const t = p.table as Table;
-      if (!(t in this.db)) return;
-      const rows = this.db[t] as { id: string }[];
-      const row = (p.eventType === "DELETE" ? p.old : p.new) as { id: string };
-      const i = rows.findIndex((r) => r.id === row.id);
-      if (p.eventType === "DELETE") { if (i >= 0) rows.splice(i, 1); }
-      else if (i >= 0) rows[i] = row; else rows.push(row);
-      if (RELOAD_ON.has(t)) this.scheduleReload();
+
+  private async snapshot(tables: Table[], signal: AbortSignal) {
+    const epoch = this.generation;
+    const changes: Change[] = [];
+    this.buffers.add(changes);
+    try {
+      const loaded = await Promise.all(tables.map(async table => {
+        const data = await readWithRetry(async () => {
+          const result = table === "messages"
+            ? await this.sb.rpc("hallway_latest_v1").abortSignal(signal)
+            : await this.sb.from(table).select(table === "profiles" ? PROFILE_COLS : "*").abortSignal(signal);
+          if (result.error || !Array.isArray(result.data)) throw new Error("Read failed");
+          return result.data;
+        }, signal);
+        return {table, data};
+      }));
+      signal.throwIfAborted();
+      if (epoch !== this.generation) return;
+      const db = { ...this.db };
+      const me = db.profiles.find(p => p.id === this.meId);
+      for (const { table, data } of loaded) {
+        if (table === "messages") {
+          // Permission changes invalidate all cached room contents, including signed links.
+          db.messages = data as Message[]; db.reactions = []; db.poll_votes = [];
+          this.imgs.clear(); this.threadCounts = {}; this.reconnects++;
+        } else (db[table] as unknown[]) = data;
+      }
+      if (me && tables.includes("profiles")) db.profiles = mergeRows(db.profiles, [me]);
+      this.db = db;
+      for (const change of changes) if (tables.includes(change.table)) this.applyChange(change, true);
+      this.loadError = null;
       this.emit();
-    }).subscribe();
-    // Presence only (who's online). Typing lives on per-room channels, see watchRoom().
-    this.presenceReady = false; this.tracked = false;
+    } finally { this.buffers.delete(changes); }
+  }
+
+  private scheduleReload(tables: Table[]) {
+    tables.forEach(t => this.reloadTables.add(t));
+    if (this.reloadTimer) return;
+    this.reloadTimer = setTimeout(() => { void this.flushReload(); }, 350 + Math.random() * 350);
+  }
+
+  private async flushReload(tables: Table[] = []) {
+    tables.forEach(t => this.reloadTables.add(t));
+    if (this.reloadTimer) clearTimeout(this.reloadTimer);
+    this.reloadTimer = null;
+    if (this.refresh) return this.refresh;
+    const epoch = this.generation;
+    this.refresh = (async () => {
+      while (this.reloadTables.size && epoch === this.generation) {
+        const requested = [...this.reloadTables]; this.reloadTables.clear();
+        try {
+          await this.snapshot(requested, AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(15_000)]));
+        } catch {
+          if (epoch === this.generation) { this.loadError = "Couldn’t refresh your rooms. Showing the last successful update."; this.emit(); }
+          return;
+        }
+      }
+    })().finally(() => { if (epoch === this.generation) this.refresh = null; });
+    return this.refresh;
+  }
+
+  private trim() {
+    this.db.messages = compactMessages(this.db.messages);
+    const ids = new Set(this.db.messages.map(m => m.id));
+    this.db.reactions = this.db.reactions.filter(r => ids.has(r.message_id));
+    this.db.poll_votes = this.db.poll_votes.filter(r => ids.has(r.message_id));
+    for (const id of Object.keys(this.threadCounts)) if (!ids.has(id)) delete this.threadCounts[id];
+  }
+
+  async fetchPage(request: PageRequest, signal: AbortSignal): Promise<PageResult> {
+    const deadline = AbortSignal.any([signal, this.lifetime.signal, AbortSignal.timeout(15_000)]);
+    const changes: Change[] = [];
+    this.buffers.add(changes);
+    try {
+      const page = await readWithRetry(async () => {
+        const { data, error } = await this.sb.rpc("hallway_page_v1", {
+          p_channel: request.channel_id ?? null, p_convo: request.convo_id ?? null, p_server: request.server_id ?? null,
+          p_thread: request.thread ?? null, p_before: request.before?.created_at ?? null, p_before_id: request.before?.id ?? null,
+          p_search: request.search ?? null, p_pins: !!request.pins, p_author: request.author ?? null,
+        }).abortSignal(deadline);
+        if (error || !Array.isArray(data)) throw new Error("Page failed");
+        return data as Message[];
+      }, deadline);
+      deadline.throwIfAborted();
+      const result = { rows: page.slice(0, 60), more: page.length > 60 };
+      if (!page.length || request.search !== undefined || request.pins) return result;
+      const ids = result.rows.map(m => m.id);
+      const details = await readWithRetry(async () => {
+        const { data, error } = await this.sb.rpc("hallway_details_v1", { p_ids: ids }).abortSignal(deadline);
+        if (error || !data) throw new Error("Message details failed");
+        return data as { reactions: DB["reactions"]; poll_votes: DB["poll_votes"]; counts: Record<string, number>; parents: Message[] };
+      }, deadline);
+      deadline.throwIfAborted();
+      const db = this.db;
+      db.messages = mergeRows(db.messages.filter(m => !ids.includes(m.id)), [...details.parents, ...result.rows]);
+      db.reactions = mergeRows(db.reactions.filter(r => !ids.includes(r.message_id)), details.reactions);
+      db.poll_votes = mergeRows(db.poll_votes.filter(r => !ids.includes(r.message_id)), details.poll_votes);
+      for (const id of ids) this.threadCounts[id] = Number(details.counts[id] ?? 0);
+      for (const change of changes) if (["messages","reactions","poll_votes"].includes(change.table)) this.applyChange(change, true);
+      this.trim(); this.emit();
+      return result;
+    } finally { this.buffers.delete(changes); }
+  }
+
+  async fetchInvites(server: string) {
+    const epoch = this.generation;
+    const { data, error } = await this.sb.from("invites").select("*").eq("server_id", server)
+      .abortSignal(AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(12_000)]));
+    if (epoch !== this.generation) return;
+    if (error) throw new Error("Couldn’t load invites.");
+    this.db.invites = data; this.emit();
+  }
+
+  private applyChange(change: Change, replay = false) {
+    const { table, row, event } = change;
+    const rows = this.db[table] as { id: string }[];
+    const i = rows.findIndex(r => r.id === row.id);
+    const previous = rows[i];
+    if ((table === "reactions" || table === "poll_votes") && event !== "DELETE"
+        && !this.db.messages.some(m => m.id === (row as DB["reactions"][number]).message_id)) return;
+    if (event === "DELETE") { if (i >= 0) rows.splice(i, 1); }
+    else if (i >= 0) rows[i] = row;
+    else rows.push(row);
+    if (table === "messages") {
+      const m = row as Message;
+      const old = previous as Message | undefined;
+      if (m.deleted || event === "DELETE" || m.image_status !== "approved") this.imgs.delete("u:" + m.id);
+      if (m.image_status !== "pending") this.imgs.delete("a:" + m.id);
+      const root = m.thread_root ?? old?.thread_root;
+      if (!replay && root && root in this.threadCounts) {
+        const diff = Number(!m.deleted && event !== "DELETE") - Number(!!old && !old.deleted);
+        this.threadCounts[root] = Math.max(0, this.threadCounts[root] + diff);
+      }
+      if (this.db.messages.length > 1200) this.trim();
+    }
+    if (replay) return;
+    if (table === "members" || table === "convo_members") {
+      const user = ((event === "DELETE" ? previous : row) as { user_id?: string } | undefined)?.user_id;
+      if (user === this.meId) this.scheduleReload(table === "members" ? GROUPS : DIRECT);
+      else if (event === "INSERT" && user && !this.db.profiles.some(p => p.id === user)) this.scheduleReload(["profiles"]);
+    }
+    if (table === "friendships" && event === "INSERT") this.scheduleReload(["profiles"]);
+    this.emit();
+  }
+
+  private listen(epoch: number) {
+    const subscribed = new Promise<void>(resolve => {
+      this.sb.channel("db", { config: { private: PRIVATE_RT } }).on("postgres_changes", { event: "*", schema: "public" }, p => {
+        if (epoch !== this.generation || !Object.hasOwn(this.db, p.table) || ["audit_log","reports","profiles"].includes(p.table)) return;
+        const row = (p.eventType === "DELETE" ? p.old : p.new) as { id: string };
+        const change = { table: p.table as Table, row, event: p.eventType };
+        for (const buffer of this.buffers) buffer.push(change);
+        this.applyChange(change);
+      }).subscribe(status => {
+        if (epoch !== this.generation) return;
+        if (status === "SUBSCRIBED") {
+          const reconcile = this.ready || this.connected || this.reconnectPending;
+          this.connected = true; this.reconnectPending = false;
+          resolve();
+          if (reconcile) { this.scheduleReload(DIRECTORY); void this.refreshMe(); }
+        } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
+          this.reconnectPending = true;
+        }
+      });
+    });
     const ch = this.presence_ch = this.sb.channel("presence", { config: { presence: { key: this.meId! }, private: PRIVATE_RT } });
-    ch.on("presence", { event: "sync" }, () => { this.online = new Set(Object.keys(ch.presenceState())); this.emit(); })
-      .subscribe((s) => { if (s === "SUBSCRIBED") { this.presenceReady = true; this.syncPresence(); } });
-    const open = [...this.rooms.entries()]; this.rooms.clear();
-    for (const [scope, r] of open) { if (r.drop) clearTimeout(r.drop); if (r.refs > 0) this.rooms.set(scope, { ch: this.roomChannel(scope), refs: r.refs }); }
+    ch.on("presence", { event: "sync" }, () => {
+      if (epoch === this.generation) { this.online = new Set(Object.keys(ch.presenceState())); this.emit(); }
+    }).subscribe(s => {
+      if (epoch !== this.generation) return;
+      this.presenceReady = s === "SUBSCRIBED";
+      this.tracked = false;
+      if (this.presenceReady) this.syncPresence();
+    });
+    return subscribed;
   }
   protected emit() { super.emit(); this.syncPresence(); }
   /** Invisible users aren't tracked at all, so they never show up in anyone's presence state. */
@@ -297,11 +491,14 @@ class LiveBackend extends Base implements Backend {
     };
   }
   async act(a: Action): Promise<ActionResult> {
+    const epoch = this.generation;
+    if (a.type === "message.send" && !a.client_id) a = { ...a, client_id: crypto.randomUUID() };
     // Text messages show up instantly (dimmed) and are swapped for the real row when the server answers.
     const temp = a.type === "message.send" && !a.image_url && this.meId ? this.addPending(a) : null;
     let r: { status: number; json: ActionResult };
     try { r = await this.api("/api/action", a); }
     catch { if (temp) this.dropPending(temp); return { ok: false, error: "Can't reach Hallway. Check your connection." }; }
+    if (epoch !== this.generation) return { ok: false, error: "Account changed." };
     if (temp) {
       const i = this.db.messages.findIndex((m) => m.id === temp);
       if (r.json.ok && r.json.id && i >= 0) {
@@ -312,15 +509,24 @@ class LiveBackend extends Base implements Backend {
     }
     if (r.status >= 500) return { ok: false, error: "Something went wrong. Try again." };
     if (r.json.timeout) announceTimeout(r.json.timeout, r.json.error ?? "");
-    if (["server.join", "invite.use", "server.create", "dm.open", "server.leave", "member.kick", "block.toggle"].includes(a.type)) await this.loadAll();
-    else if (a.type.startsWith("message.") || a.type.startsWith("reaction.") || a.type.startsWith("poll.")) {
-      if (!r.json.ok) void this.refreshMe(); // a blocked word sets a timeout; show it without slowing the reply
-    } else await this.refreshMe();
+    if (!r.json.ok) { if (r.json.blocked || r.json.timeout) void this.refreshMe(); return r.json; }
+    if (["server.join", "invite.use", "server.create", "server.leave", "server.delete"].includes(a.type)) await this.flushReload(GROUPS);
+    else if (a.type === "dm.open") await this.flushReload(DIRECT);
+    else if (a.type === "block.toggle") await this.flushReload(["blocks","friendships"]);
+    else if (a.type === "profile.update" || a.type === "admin.mute") await this.refreshMe();
+    else if (a.type === "invite.create") await this.fetchInvites(a.server_id).catch(() => {});
     return r.json;
   }
   private async refreshMe() {
-    const me = await this.api("/api/me");
-    if (me.status === 200) { this.db.profiles = [...this.db.profiles.filter((p) => p.id !== this.meId), me.json as Profile]; this.emit(); }
+    const epoch = this.generation;
+    try {
+      const me = await this.api("/api/me");
+      if (epoch !== this.generation) return;
+      if (me.status !== 200) throw new Error();
+      this.db.profiles = mergeRows(this.db.profiles, [me.json as Profile]); this.emit();
+    } catch {
+      if (epoch === this.generation) { this.loadError = "Couldn’t refresh your profile."; this.emit(); }
+    }
   }
   private addPending(a: Extract<Action, { type: "message.send" }>) {
     const id = `pending:${crypto.randomUUID()}`;
@@ -333,23 +539,34 @@ class LiveBackend extends Base implements Backend {
     return id;
   }
   private dropPending(id: string) { this.db.messages = this.db.messages.filter((m) => m.id !== id); this.emit(); }
-  private async finishPendingSignup() {
-    const pending = localStorage.getItem("hallway:pending-signup");
-    if (!pending) return;
-    const r = await this.api("/api/profile", JSON.parse(pending));
-    if (r.status === 200 || r.status === 409) localStorage.removeItem("hallway:pending-signup");
-  }
   async signUp(s: SignupInput) {
     const err = validateSignup(s); if (err) return err;
-    if (!s.email || !s.password) return "Email and password are required.";
-    if (s.password.length < 10) return "Use at least 10 characters for your password.";
+    if (!this.meId) {
+      if (!s.email || !s.password) return "Email and password are required.";
+      if (s.password.length < 10) return "Use at least 10 characters for your password.";
+      this.signingUp = true;
+      try {
+        const { data, error } = await this.sb.auth.signUp({
+          email: s.email, password: s.password, options: s.captchaToken ? { captchaToken: s.captchaToken } : undefined,
+        });
+        if (error) return error.message;
+        if (!data.session) return "CHECK_EMAIL";
+        if (this.meId && this.meId !== data.session.user.id) return "Your account changed. Please sign in again.";
+        this.meId = data.session.user.id; this.token = data.session.access_token;
+        this.markSession(this.meId, false);
+      } catch { return "Couldn’t create a login. Try again."; }
+      finally { this.signingUp = false; }
+    }
+    const owner = this.meId;
     const { username, display_name, birthdate } = s;
-    localStorage.setItem("hallway:pending-signup", JSON.stringify({ username, display_name, birthdate }));
-    const { data, error } = await this.sb.auth.signUp({ email: s.email, password: s.password, options: s.captchaToken ? { captchaToken: s.captchaToken } : undefined });
-    if (error) return error.message;
-    if (!data.session) return "CHECK_EMAIL";
-    this.markSession(data.session.user.id, false);
-    return null;
+    let failure: string | null = null;
+    try {
+      const r = await this.api("/api/profile", { username, display_name, birthdate });
+      if (r.status !== 200 && r.json.code !== "PROFILE_EXISTS") failure = r.json.error ?? "Couldn’t finish setup. Try again.";
+    } catch { failure = "Couldn’t finish setup. Check your connection and try again."; }
+    if (this.meId !== owner) return "Your account changed. Please sign in again.";
+    await this.boot();
+    return failure ?? this.loadError;
   }
   async signIn(email: string, password?: string, captchaToken?: string, remember = false) {
     const { data, error } = await this.sb.auth.signInWithPassword({ email, password: password ?? "", options: captchaToken ? { captchaToken } : undefined });
@@ -357,7 +574,12 @@ class LiveBackend extends Base implements Backend {
     this.markSession(data.user.id, remember);
     return null;
   }
-  async signOut() { this.markSession(null, false); await this.sb.auth.signOut(); }
+  async signOut() {
+    this.markSession(null, false);
+    this.meId = null; this.token = ""; this.reset();
+    await this.sb.auth.signOut({ scope: "local" });
+    await this.boot();
+  }
 
   /* "Remember me": a remembered login lasts 90 days on this browser, tied to that one account.
    * Without it, the login ends when the browser closes (a session cookie marks the live browser session).
@@ -390,21 +612,26 @@ class LiveBackend extends Base implements Backend {
   }
   /** Images are private: ask the server (with our token) for a short-lived signed URL, cache it, re-render when it arrives. */
   imageSrc(m: Message, asAdmin = false) {
-    if (!m.image_url || m.id.startsWith("pending:") || (m.image_status !== "approved" && !asAdmin)) return null;
+    if (m.deleted || !m.image_url || m.id.startsWith("pending:") || (m.image_status !== "approved" && !asAdmin)) return null;
     const key = `${asAdmin ? "a" : "u"}:${m.id}`, hit = this.imgs.get(key);
     if (!hit || hit.until < Date.now()) void this.fetchImage(key, m.id, asAdmin);
-    return hit?.url ?? null;
+    return hit && hit.until >= Date.now() ? hit.url : null;
   }
   private async fetchImage(key: string, id: string, asAdmin: boolean) {
     if (this.imgLoading.has(key)) return;
+    const epoch = this.generation;
     this.imgLoading.add(key);
     try {
       const r = await this.api(`${asAdmin ? "/api/admin/image" : "/api/image"}?id=${encodeURIComponent(id)}`);
       const url = r.status === 200 && typeof r.json.url === "string" ? r.json.url as string : null;
-      // On failure keep any older URL and retry in a minute rather than hammering the route on every render.
-      this.imgs.set(key, { url: url ?? this.imgs.get(key)?.url ?? null, until: Date.now() + (url ? IMG_TTL_MS : 60_000) });
-    } catch { this.imgs.set(key, { url: this.imgs.get(key)?.url ?? null, until: Date.now() + 60_000 }); }
-    finally { this.imgLoading.delete(key); this.emit(); }
+      if (epoch !== this.generation) return;
+      if (this.imgs.size >= 160) this.imgs.delete(this.imgs.keys().next().value!);
+      this.imgs.set(key, { url, until: Date.now() + (url ? (asAdmin ? 240_000 : IMG_TTL_MS) : 60_000) });
+    } catch {
+      if (epoch === this.generation) this.imgs.set(key, { url: null, until: Date.now() + 60_000 });
+    } finally {
+      if (epoch === this.generation) { this.imgLoading.delete(key); this.emit(); }
+    }
   }
   authHeaders(): Record<string, string> { return { authorization: `Bearer ${this.token}` }; }
 }
@@ -413,7 +640,14 @@ class LiveBackend extends Base implements Backend {
 export const LIVE = !!process.env.NEXT_PUBLIC_SUPABASE_URL;
 let singleton: (DemoBackend | LiveBackend) | null = null;
 function backend() {
-  if (!singleton) { singleton = LIVE ? new LiveBackend() : new DemoBackend(); void singleton.init(); }
+  if (!singleton) {
+    if (!LIVE && (process.env.NODE_ENV === "production" || process.env.NEXT_PUBLIC_ALLOW_DEMO_MODE !== "1"))
+      throw new Error("Configure Hallway or explicitly enable local demo mode.");
+    const instance = singleton = LIVE ? new LiveBackend() : new DemoBackend();
+    const fail = () => { if (!instance.ready) { instance.loadError = "Couldn’t start Hallway. Check your connection and retry."; instance.signalFailure(); } };
+    const timer = setTimeout(fail, 30_000);
+    void instance.init().catch(fail).finally(() => clearTimeout(timer));
+  }
   return singleton;
 }
 
@@ -427,7 +661,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [b, setB] = useState<Backend | null>(null);
   useEffect(() => setB(backend()), []);
   if (!b) return null;
-  return <Ctx.Provider value={b}>{children}</Ctx.Provider>;
+  return <Ctx.Provider value={b}><LoadStatus>{children}</LoadStatus></Ctx.Provider>;
+}
+
+function LoadStatus({ children }: { children: ReactNode }) {
+  const { b, me } = useStore();
+  const retry = b.loadError && <div role="alert" className="flex items-center justify-center gap-4 bg-bg-2 text-fg p-4">
+    <span>{b.loadError}</span><button className="btn btn-primary" onClick={() => location.reload()}>Retry</button>
+  </div>;
+  if (retry && (!me || !b.ready || !b.db.servers.length)) return <main className="grid place-items-center min-h-screen">{retry}</main>;
+  // `children` keeps its position, so a banner coming or going never remounts the open room or player.
+  return <>{retry && <div className="fixed inset-x-0 top-0 z-[80]">{retry}</div>}{children}</>;
 }
 /** Re-renders on every store change. Returns the backend plus a version number for memo deps. */
 export function useStore() {

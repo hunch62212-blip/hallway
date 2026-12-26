@@ -1,6 +1,6 @@
 "use client";
 import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useStore } from "@/lib/store";
 import { channelsOf, groupByCategory, channelUnread, roleOf, presenceOf, byId, isModRole } from "@/lib/selectors";
 import type { Server, Role, Profile } from "@/lib/types";
@@ -86,6 +86,9 @@ function ServerSettings({ s, tab, onTab, onClose }: { s: Server; tab: "overview"
   const [f, setF] = useState({ name: s.name, description: s.description, visibility: s.visibility, tags: s.tags });
   const [nc, setNc] = useState({ name: "", kind: "text" as "text" | "watch", category: "Hangout", topic: "" });
   const [confirm, setConfirm] = useState("");
+  useEffect(() => {
+    if (tab === "invites") void b.fetchInvites?.(s.id).catch(() => toast("Couldn’t load invitations.", "error"));
+  }, [tab, b, s.id, toast]);
   const run = async (a: Parameters<typeof b.act>[0], ok?: string) => { const r = await b.act(a); if (!r.ok) toast(r.error!, "error"); else if (ok) toast(ok, "ok"); return r; };
   const myRole = roleOf(db, s.id, me!.id);
   const members = db.members.filter((m) => m.server_id === s.id);

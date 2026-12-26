@@ -12,7 +12,7 @@ export default function Login() {
   const [err, setErr] = useState<string | null>(null); const [busy, setBusy] = useState(false); const [show, setShow] = useState(false);
   const [token, setToken] = useState(""); const [reset, setReset] = useState(0);
   const onToken = useCallback((t: string) => setToken(t), []);
-  useEffect(() => { if (me) router.replace("/app"); }, [me, router]);
+  useEffect(() => { if (me) router.replace("/app"); else if (b.ready && b.meId && !b.loadError) router.replace("/join"); }, [b.ready, b.meId, b.loadError, me, router]);
 
   async function go(e?: React.FormEvent) {
     e?.preventDefault(); setErr(null);

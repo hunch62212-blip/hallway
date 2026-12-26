@@ -15,13 +15,20 @@ export interface Provider {
 
 async function* lines(res: Response) {
   const reader = res.body!.getReader(); const dec = new TextDecoder(); let buf = "";
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buf += dec.decode(value, { stream: true });
-    let i; while ((i = buf.indexOf("\n")) >= 0) { yield buf.slice(0, i).trim(); buf = buf.slice(i + 1); }
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      if (buf.length > 1_000_000) throw new Error("Provider response exceeded the limit");
+      let i; while ((i = buf.indexOf("\n")) >= 0) { yield buf.slice(0, i).trim(); buf = buf.slice(i + 1); }
+    }
+    buf += dec.decode();
+    if (buf.trim()) yield buf.trim();
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
-  if (buf.trim()) yield buf.trim();
 }
 const untilMidnightPT = () => {
   const now = new Date(); const pt = new Date(now.toLocaleString("en-US", { timeZone: "America/Los_Angeles" }));
@@ -75,7 +82,8 @@ function openAICompatible(id: string, label: string, env: { key: string; base: s
       });
       if (!res.ok) throw httpError(label, res.status, await res.text());
       for await (const l of lines(res)) {
-        if (!l.startsWith("data:") || l === "data: [DONE]") continue;
+        if (l === "data: [DONE]") return;
+        if (!l.startsWith("data:")) continue;
         const t = JSON.parse(l.slice(5)).choices?.[0]?.delta?.content;
         // Drop citation markers like 【3†L8-L10】 that browsing models add.
         if (t) yield (t as string).replace(/【[^】]*】/g, "");

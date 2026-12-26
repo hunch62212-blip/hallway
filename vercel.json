@@ -1,4 +1,5 @@
 {
   "regions": ["pdx1"],
-  "buildCommand": "next build && if [ -f home-static.tgz ]; then tar --skip-old-files -xzf home-static.tgz -C .next/static; fi"
+  "crons": [{ "path": "/api/internal/maintenance", "schedule": "20 9 * * *" }],
+  "buildCommand": "npm run build && if [ -f home-static.tgz ]; then tar --skip-old-files -xzf home-static.tgz -C .next/static; fi"
 }

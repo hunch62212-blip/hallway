@@ -93,7 +93,7 @@ alter table channels enable row level security;      create policy r on channels
 alter table invites enable row level security;       create policy r on invites for select to authenticated using (is_member(server_id));
 alter table convos enable row level security;        create policy r on convos for select to authenticated using (in_convo(id));
 alter table convo_members enable row level security; create policy r on convo_members for select to authenticated using (in_convo(convo_id));
-alter table messages enable row level security;      create policy r on messages for select to authenticated using (can_see_message(id) or is_admin());
+alter table messages enable row level security;      create policy r on messages for select to authenticated using (can_see_message(id));
 alter table reactions enable row level security;     create policy r on reactions for select to authenticated using (can_see_message(message_id));
 alter table poll_votes enable row level security;    create policy r on poll_votes for select to authenticated using (can_see_message(message_id));
 alter table friendships enable row level security;   create policy r on friendships for select to authenticated using (auth.uid() in (requester_id, addressee_id));

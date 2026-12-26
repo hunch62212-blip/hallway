@@ -2,6 +2,7 @@
 import Link from "next/link";
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useStore } from "@/lib/store";
+import type { WatchEnded } from "@/lib/action-schema";
 import type { WatchRoom } from "@/lib/types";
 import { Icon } from "./icons";
 import { cx, useToast } from "./ui";
@@ -84,6 +85,17 @@ function RoomPlayer({ room: roomId, anchor, yt, fsRef, onClose }: { room: string
   const syncRef = useRef<() => void>(() => {});
   const endedFor = useRef<string | null>(null);
 
+  const reportEnd = useCallback(async (current: WatchRoom, duration?: number) => {
+    if (!current.video_id) return;
+    const key = current.video_id + ":" + current.updated_at;
+    if (endedFor.current === key) return;
+    endedFor.current = key;
+    const op: WatchEnded = { kind: "ended", video_id: current.video_id,
+      duration: duration && Number.isFinite(duration) && duration > 0 && duration <= 86400 ? duration : undefined };
+    const result = await b.act({ type: "watch.update", room_id: roomId, op });
+    if (!result.ok) toast(result.error ?? "Couldn’t advance the queue. Use Next to retry.", "error");
+  }, [b, roomId, toast]);
+
   // Create the player once.
   useEffect(() => {
     let dead = false;
@@ -96,7 +108,7 @@ function RoomPlayer({ room: roomId, anchor, yt, fsRef, onClose }: { room: string
           onReady: () => { setReady(true); setVol({ v: yt.current?.getVolume() ?? 100, muted: !!yt.current?.isMuted() }); },
           onStateChange: (e: { data: number }) => {
             if (e.data === 1) syncRef.current();
-            if (e.data === 0) { const r = b.db.watch_rooms.find((x) => x.id === roomId); if (r?.video_id) void b.act({ type: "watch.update", room_id: roomId, op: { kind: "ended", video_id: r.video_id, duration: yt.current?.getDuration?.() } }); }
+            if (e.data === 0) { const r = b.db.watch_rooms.find((x) => x.id === roomId); if (r?.video_id) void reportEnd(r, yt.current?.getDuration?.()); }
           },
           onError: () => toast("That video can't be played here (embedding disabled or blocked).", "error"),
         },
@@ -109,7 +121,7 @@ function RoomPlayer({ room: roomId, anchor, yt, fsRef, onClose }: { room: string
       if (roomId.startsWith("solo:") && r?.playing && at != null) void b.act({ type: "watch.update", room_id: roomId, op: { kind: "pause", position: at } });
       yt.current?.destroy(); yt.current = null;
     };
-  }, [roomId, b, yt, toast]);
+  }, [roomId, b, yt, toast, reportEnd]);
 
   // Keep the local player in sync with shared room state.
   const pauseT = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -133,7 +145,7 @@ function RoomPlayer({ room: roomId, anchor, yt, fsRef, onClose }: { room: string
         // Seeking to the last second is what made videos play for a blink and then skip. Solo: carry on from
         // where you were. Shared: the video really is over, so move the room on once.
         if (roomId.startsWith("solo:")) { const at = Math.min(room.position, Math.max(0, d - 5)); p.seekTo(at, true); void b.act({ type: "watch.update", room_id: roomId, op: { kind: "play", position: at } }); }
-        else if (endedFor.current !== room.video_id) { endedFor.current = room.video_id; void b.act({ type: "watch.update", room_id: roomId, op: { kind: "ended", video_id: room.video_id, duration: d } }); }
+        else void reportEnd(room, d);
         return;
       }
       if (d > 0 && !isLiveStream(p) && Math.abs(p.getCurrentTime() - target) > 2.5) p.seekTo(target, true);
@@ -145,7 +157,7 @@ function RoomPlayer({ room: roomId, anchor, yt, fsRef, onClose }: { room: string
     sync();
     const t = setInterval(sync, 4000);
     return () => clearInterval(t);
-  }, [ready, room, yt, roomId, b]);
+  }, [ready, room, yt, roomId, b, reportEnd]);
 
   // Follow the anchor (full view) or dock as a mini player.
   const [rect, setRect] = useState<DOMRect | null>(null);

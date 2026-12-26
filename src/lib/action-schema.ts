@@ -19,10 +19,12 @@ const watchOp = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("pause"), position }),
   z.strictObject({ kind: z.literal("seek"), position }),
   z.strictObject({ kind: z.literal("next") }),
-  z.strictObject({ kind: z.literal("ended"), video_id: videoId }),
+  z.strictObject({ kind: z.literal("ended"), video_id: videoId, duration: position.optional() }),
   z.strictObject({ kind: z.literal("skip_vote") }),
   z.strictObject({ kind: z.literal("dequeue"), index: z.number().int().min(0).max(100) }),
 ]);
+
+export type WatchEnded = Extract<z.infer<typeof watchOp>, { kind: "ended" }>;
 
 const poll = z.strictObject({ question: text(140).min(1), options: z.array(text(60).min(1)).min(2).max(6) });
 
@@ -55,7 +57,7 @@ export const ActionSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("member.role"), server_id: id, user_id: id, role }),
   z.strictObject({ type: z.literal("member.kick"), server_id: id, user_id: id }),
   z.strictObject({
-    type: z.literal("message.send"), channel_id: id.optional(), convo_id: id.optional(), content: text(4000),
+    type: z.literal("message.send"), client_id: id.optional(), channel_id: id.optional(), convo_id: id.optional(), content: text(4000),
     reply_to: id.nullable().optional(), thread_root: id.nullable().optional(),
     image_url: z.string().regex(/^pending\/[0-9a-f-]{36}\/[0-9a-f-]{36}\.jpg$/).nullable().optional(), poll: poll.nullable().optional(),
   }),
@@ -73,7 +75,7 @@ export const ActionSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("read.mark"), target_id: text(80).min(1) }),
   z.strictObject({ type: z.literal("watch.update"), room_id: z.union([id, z.string().regex(/^solo:[0-9a-fA-F-]{36}$/)]), op: watchOp }),
   z.strictObject({ type: z.literal("admin.report"), report_id: id, status: z.enum(["resolved", "dismissed"]) }),
-  z.strictObject({ type: z.literal("admin.image"), message_id: id, approve: z.boolean(), note: text(300).optional() }),
+  z.strictObject({ type: z.literal("admin.image"), message_id: id, approve: z.boolean(), preserve: z.boolean().optional(), note: text(300).optional() }),
   z.strictObject({ type: z.literal("admin.ban"), user_id: id, banned: z.boolean() }),
   z.strictObject({ type: z.literal("admin.mute"), user_id: id, seconds: z.number().int().min(0).max(60 * 60 * 24 * 30) }),
   z.strictObject({ type: z.literal("admin.kick"), user_id: id }),

@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { modConfigured, modJson } from "@/lib/server/ai/modgemini";
-import { getSettings, type Settings } from "@/lib/server/settings";
+import { getSettings } from "@/lib/server/settings";
 
 /** Image moderation agent (Gemini Flash-Lite on the moderation key). Every chat image is held as "pending" for everyone until this returns.
  *  allow → shown; reject → removed; review (unsure, refused, or error) → waits for a human admin. */
@@ -33,7 +33,8 @@ const SCHEMA = {
 
 export async function moderateImage(base64Jpeg: string, mediaType: "image/jpeg" | "image/png" | "image/webp" = "image/jpeg"): Promise<ModerationResult> {
   // Admin → AI → "AI moderation" off: no model looks at images; every upload waits for a human admin (fail closed).
-  if ((await getSettings().catch((): Settings => ({}))).mod_enabled === false)
+  const settings = await getSettings().catch(() => null);
+  if (!settings || settings.mod_enabled === false)
     return { verdict: "review", category: "other", reason: "AI moderation is switched off — waiting for an admin.", source: "unavailable" };
   if (!modConfigured()) {
     return { verdict: "review", category: "other", reason: "Moderation agent not configured — waiting for an admin.", source: "unavailable" };

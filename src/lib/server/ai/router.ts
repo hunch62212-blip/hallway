@@ -10,7 +10,7 @@ import { SECURITY, OutputScreen } from "./guard";
 const bench = new Map<string, number>();        // provider id -> benched until (ms)
 const usage = new Map<string, { day: string; n: number }>();
 
-const DAILY: Record<string, number> = { gemini: Number(process.env.GEMINI_DAILY_LIMIT || 240) }; // stay under free-tier RPD
+import { DAILY, reserveProvider } from "../ratelimit";
 
 export const SYSTEM = `You are Hallway Help, a general-purpose AI assistant inside Hallway, a chat site for students aged 13-18.
 - Just help. Answer directly and do what the student asks: write essays, paragraphs, stories, code, emails and summaries, solve problems, explain things, brainstorm, give opinions and advice. Don't lecture, don't refuse to write something because it's homework, and don't turn requests into a quiz. If they ask you to explain or teach, then teach.
@@ -37,7 +37,7 @@ function count(p: Provider) {
 }
 
 export function status() {
-  return Object.values(PROVIDERS).map((p) => ({ id: p.id, label: p.label, configured: p.configured(), benchedFor: Math.max(0, (bench.get(p.id) ?? 0) - Date.now()), today: usage.get(p.id)?.n ?? 0, dailyLimit: DAILY[p.id] ?? null }));
+  return Object.values(PROVIDERS).map((p) => ({ id: p.id, label: p.label, configured: p.configured(), benchedFor: Math.max(0, (bench.get(p.id) ?? 0) - Date.now()), today: usage.get(p.id)?.day === new Date().toISOString().slice(0, 10) ? usage.get(p.id)!.n : 0, dailyLimit: DAILY[p.id] ?? null }));
 }
 
 export type Event = { type: "meta"; provider: string; web: boolean } | { type: "delta"; text: string } | { type: "done" } | { type: "error"; message: string } | { type: "notice"; text: string };
@@ -54,7 +54,7 @@ async function chainFor(key: "ai_order", fallback: string) {
     Object.assign(modelOverride, st.ai_models ?? {});
   }
   const ids = (st[key]?.length ? st[key]! : (process.env.AI_ORDER || fallback).split(",")).map((s) => s.trim());
-  return ids.map((i) => PROVIDERS[i]).filter((p): p is Provider => !!p && !(st.ai_disabled ?? []).includes(p.id));
+  return [...new Set(ids)].filter((i) => Object.hasOwn(PROVIDERS, i)).map((i) => PROVIDERS[i]).filter((p): p is Provider => !!p && !(st.ai_disabled ?? []).includes(p.id));
 }
 
 /** Start of the trailing (possibly unfinished) word. */
@@ -81,7 +81,9 @@ export async function* route(turns: Turn[], signal: AbortSignal, pin?: string): 
   };
 
   for (const p of chain) {
-    if (!available(p)) continue;
+    if (signal.aborted) return;
+    if (!available(p) || !(await reserveProvider(p.id))) continue;
+    if (signal.aborted) return;
     // `emitted` = how much of `sent` the student has been sent. Text is only emitted after it was checked, and the
     // trailing (possibly unfinished) word is held back until the next chunk or the final flush checks it.
     let sent = "", started = false, checked = 0, emitted = 0;
@@ -128,9 +130,9 @@ export async function* route(turns: Turn[], signal: AbortSignal, pin?: string): 
       if (signal.aborted) return;
       const cool = e instanceof ProviderError ? e.cooldownMs : slow.signal.aborted ? 90_000 : 30_000;
       bench.set(p.id, Date.now() + cool);
-      console.warn(`[ai] ${p.id} failed: ${(e as Error).message}; benched ${Math.round(cool / 1000)}s`);
+      console.warn(`[ai] ${p.id} unavailable for ${Math.round(cool / 1000)}s`);
       if (started) { yield { type: "notice", text: "\n\n_(Connection dropped — ask again to continue.)_" }; yield { type: "done" }; return; }
-    }
+    } finally { clearTimeout(timer); slow.abort(); }
   }
   yield { type: "error", message: "Hallway Help is busy right now. Try again in a minute." };
 }

@@ -30,6 +30,7 @@ export async function middleware(req: NextRequest) {
   if (process.env.HOME_NODE) {
     return key && req.headers.get(KEY) === key ? NextResponse.next() : new NextResponse("Not found", { status: 404 });
   }
+  if (req.nextUrl.pathname.startsWith("/api/internal/")) return NextResponse.next(); // Vercel's own cron: it is the backup for the Dell's job
   const origin = process.env.HOME_ORIGIN;
   if (!origin || !key || !(await homeUp(origin, key))) return NextResponse.next();
   const headers = new Headers(req.headers);

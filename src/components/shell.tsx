@@ -1,4 +1,5 @@
 "use client";
+import { useStaffCounts } from "./staff";
 import { Mark } from "./logo";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
@@ -43,6 +44,7 @@ function RailGlyph({ icon, active, accent }: { icon: IconName; active?: boolean;
 }
 
 export function Rail() {
+  const counts = useStaffCounts();
   const { db, me } = useStore();
   const path = usePathname();
   const [create, setCreate] = useState(false);
@@ -68,7 +70,7 @@ export function Rail() {
       <RailButton href="/app/games" label="Games" active={path.startsWith("/app/games")}><RailGlyph icon="pad" active={path.startsWith("/app/games")} /></RailButton>
       <RailButton href="/app/listen" label="Listen & watch" active={path.startsWith("/app/listen")}><RailGlyph icon="music" active={path.startsWith("/app/listen")} /></RailButton>
       <RailButton href="/app/ask" label="Ask Hallway (AI)" active={path.startsWith("/app/ask")}><RailGlyph icon="ask" active={path.startsWith("/app/ask")} accent /></RailButton>
-      {me.is_admin && <RailButton href="/app/admin" label="Moderation" active={path.startsWith("/app/admin")} badge={db.reports.filter((r) => r.status === "open").length + db.messages.filter((m) => m.image_status === "pending").length}><RailGlyph icon="shield" active={path.startsWith("/app/admin")} /></RailButton>}
+      {me.is_admin && <RailButton href="/app/admin" label="Moderation" active={path.startsWith("/app/admin")} badge={counts.reports + counts.images}><RailGlyph icon="shield" active={path.startsWith("/app/admin")} /></RailButton>}
       <CreateServer open={create} onClose={() => setCreate(false)} />
     </nav>
   );

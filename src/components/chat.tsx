@@ -2,8 +2,9 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useRouter } from "next/navigation";
 import ReactMarkdown from "react-markdown";
+import { useHistory } from "@/lib/use-history";
 import { useStore } from "@/lib/store";
-import { byId, roomMessages, presenceOf, isFriend, roleOf, isModRole } from "@/lib/selectors";
+import { blockedIds, byId, roomMessages, presenceOf, isFriend, roleOf, isModRole } from "@/lib/selectors";
 import { isSafeLink } from "@/lib/filter";
 import type { Message, Profile, Report } from "@/lib/types";
 import { Avatar, Modal, Menu, MenuItem, cx, timeLabel, useToast } from "./ui";
@@ -135,7 +136,7 @@ const Row = memo(function Row({ m, prev, me, canMod, onReply, onThread, onProfil
               <textarea className="input" aria-label="Edit message" rows={2} autoFocus value={draft} onChange={(e) => setDraft(e.target.value)}
                 onKeyDown={async (e) => {
                   if (e.key === "Escape") setEditing(null);
-                  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); const r = await b.act({ type: "message.edit", message_id: m.id, content: draft }); if (!r.ok) toast(r.error!, "error"); else setEditing(null); }
+                  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); const r = await b.act({ type: "message.edit", message_id: m.id, content: draft }); if (!r.ok) toast(r.error!, "error"); else { setEditing(null); if (r.warning === "selfharm") window.dispatchEvent(new Event("hallway:support")); } }
                 }} />
               <div className="text-[12px] text-fg-3 mt-1">esc to cancel · enter to save</div>
             </div>
@@ -219,7 +220,14 @@ function Composer({ room, placeholder, replyTo, clearReply, threadRoot, disabled
   const ta = useRef<HTMLTextAreaElement>(null);
   const lastTyping = useRef(0);
   const file = useRef<HTMLInputElement>(null);
-  const draftKey = `hallway:draft:${roomKey(room)}${threadRoot ?? ""}`;
+  const draftKey = `hallway:draft:${me!.id}:${roomKey(room)}:${threadRoot ?? ""}`;
+  const retry = useRef<{ key: string; id: string; image: string | null; reply: string | null } | null>(null);
+  useEffect(() => {
+    if (threadRoot) return;
+    const show = () => setCrisis(true);
+    window.addEventListener("hallway:support", show);
+    return () => window.removeEventListener("hallway:support", show);
+  }, [threadRoot]);
 
   useEffect(() => { setText(sessionStorage.getItem(draftKey) ?? ""); }, [draftKey]);
   useEffect(() => { if (replyTo) ta.current?.focus(); }, [replyTo]);
@@ -237,8 +245,15 @@ function Composer({ room, placeholder, replyTo, clearReply, threadRoot, disabled
     if (instant) { setText(""); setPoll(null); clearReply(); sessionStorage.removeItem(draftKey); }
     else setBusy(true);
     try {
-      const image_url = image ? await b.uploadImage(image) : null;
-      const r = await b.act({ type: "message.send", ...room, content: sent.text, reply_to: sent.replyTo?.id ?? null, thread_root: threadRoot ?? null, image_url, poll: pollOut });
+      const key = JSON.stringify([sent.text, sent.image, pollOut]);
+      const old = retry.current;
+      const attempt = old && old.key === key && (!sent.replyTo || old.reply === sent.replyTo.id) ? old : {
+        key, id: crypto.randomUUID(), image: image ? await b.uploadImage(image) : null, reply: sent.replyTo?.id ?? null,
+      };
+      if (b.meId !== me?.id) return;
+      const r = await b.act({ type: "message.send", client_id: attempt.id, ...room, content: sent.text, reply_to: attempt.reply,
+        thread_root: threadRoot ?? null, image_url: attempt.image, poll: pollOut });
+      retry.current = r.ok || (r.error ?? "").includes("Upload it again") ? null : attempt;
       if (!r.ok) {
         toast(r.error!, "error");
         if (instant) { setText((t) => t || sent.text); setPoll((p) => p ?? sent.poll); }
@@ -432,13 +447,24 @@ export function ChatView({ room, header, placeholder, members, canMod, disabled,
   const scroller = useRef<HTMLDivElement>(null);
   const atBottom = useRef(true);
   const key = roomKey(room);
+  const history = useHistory(room);
+  const replies = useHistory(thread ? { ...room, thread: thread.id } : null);
 
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const msgs = useMemo(() => roomMessages(db, me!, room), [db, me, key, version]);
   const threadCounts = useMemo(() => {
     const c: Record<string, number> = {}; db.messages.forEach((m) => { if (m.thread_root && !m.deleted) c[m.thread_root] = (c[m.thread_root] ?? 0) + 1; }); return c;
   }, [db.messages, version]); // eslint-disable-line react-hooks/exhaustive-deps
-  const shown = msgs.slice(-limit);
+  const shown = b.fetchPage ? history.visible(msgs) : msgs.slice(-limit);
+  const older = (page: ReturnType<typeof useHistory>) => <>
+    {page.old && <button className="mx-auto my-2 btn btn-ghost" onClick={page.newest}>Back to newest</button>}
+    {page.loading ? <p role="status" className="p-3 text-center text-fg-3">Loading messages…</p> :
+      (page.more || page.error) && <button className="mx-auto my-3 btn btn-ghost" onClick={page.earlier}>
+        {page.error ? "Couldn’t load messages. Retry" : "Load earlier messages"}
+      </button>}
+  </>;
+  const threadRows = thread ? roomMessages(db, me!, room, thread.id) : [];
+  const visibleReplies = thread ? [...threadRows.filter(m => m.id === thread.id), ...replies.visible(threadRows.filter(m => m.id !== thread.id))] : [];
 
   useEffect(() => { setReplyTo(null); setThread(null); setLimit(120); atBottom.current = true; }, [key]);
   useEffect(() => { const el = scroller.current; if (el && atBottom.current) el.scrollTop = el.scrollHeight; }, [msgs.length, key]);
@@ -476,11 +502,11 @@ export function ChatView({ room, header, placeholder, members, canMod, disabled,
         {header}
         <div ref={scroller} role="log" aria-label="Messages" className="flex-1 min-h-0 overflow-y-auto" onScroll={(e) => { const el = e.currentTarget; atBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; }}>
           <div ref={inner} className="min-h-full flex flex-col justify-end pb-3">
-            {msgs.length > limit ? <button className="mx-auto my-3 btn btn-ghost" onClick={() => setLimit((l) => l + 120)}>Load earlier messages</button> : intro}
-            {shown.map((m, i) => <Row key={m.id} m={m} prev={shown[i - 1] ?? null} threadCount={threadCounts[m.id] ?? 0} {...rowProps} editing={editing === m.id} />)}
+            {b.fetchPage ? <>{older(history)}{!history.error && !history.loading && !history.more && intro}</> : msgs.length > limit ? <button className="mx-auto my-3 btn btn-ghost" onClick={() => setLimit((l) => l + 120)}>Load earlier messages</button> : intro}
+            {shown.map((m, i) => <Row key={m.id} m={m} prev={shown[i - 1] ?? null} threadCount={b.threadCounts?.[m.id] ?? threadCounts[m.id] ?? 0} {...rowProps} editing={editing === m.id} />)}
           </div>
         </div>
-        <Composer room={room} placeholder={placeholder} replyTo={replyTo} clearReply={() => setReplyTo(null)} disabled={disabled} members={members} />
+        <Composer key={key} room={room} placeholder={placeholder} replyTo={replyTo} clearReply={() => setReplyTo(null)} disabled={disabled} members={members} />
       </div>
       {thread && (
         <aside aria-label="Thread" className="w-[380px] max-w-full shrink-0 border-l border-line flex flex-col bg-bg-2 max-lg:absolute max-lg:inset-y-0 max-lg:right-0 max-lg:z-20">
@@ -489,9 +515,10 @@ export function ChatView({ room, header, placeholder, members, canMod, disabled,
             <button onClick={() => setThread(null)} className="text-fg-3 hover:text-fg" aria-label="Close thread"><Icon name="x" /></button>
           </div>
           <div className="flex-1 overflow-y-auto py-2">
-            {roomMessages(db, me!, room, thread.id).map((m, i, all) => <Row key={m.id} m={m} prev={i === 1 ? null : all[i - 1] ?? null} threadCount={0} inThread {...rowProps} editing={editing === m.id} />)}
+            {older(replies)}
+            {visibleReplies.map((m, i, all) => <Row key={m.id} m={m} prev={i === 1 ? null : all[i - 1] ?? null} threadCount={0} inThread {...rowProps} editing={editing === m.id} />)}
           </div>
-          <Composer room={room} placeholder="Reply in thread" replyTo={null} clearReply={() => {}} threadRoot={thread.id} disabled={disabled} members={members} />
+          <Composer key={thread.id} room={room} placeholder="Reply in thread" replyTo={null} clearReply={() => {}} threadRoot={thread.id} disabled={disabled} members={members} />
         </aside>
       )}
       <ProfileCard id={profile} onClose={() => setProfile(null)} serverId={room.channel_id ? db.channels.find((c) => c.id === room.channel_id)?.server_id : undefined} />
@@ -507,22 +534,32 @@ export function useCanMod(serverId?: string) {
 
 /** Pinned + search panel used in channel headers. */
 export function HeaderTools({ room, serverId }: { room: Room; serverId?: string }) {
-  const { db, me } = useStore();
+  const { b, db, me } = useStore();
   const [panel, setPanel] = useState<"pins" | "search" | null>(null);
   const [q, setQ] = useState("");
+  const fromName = q.match(/from:(\S+)/)?.[1]?.toLowerCase();
+  const term = q.replace(/from:\S+/, "").trim().toLowerCase();
+  const author = fromName ? db.profiles.find(p => p.username === fromName)?.id : undefined;
+  const search = useHistory(panel === "pins" ? { ...room, pins:true } :
+    panel === "search" && (term || author) && (!fromName || author) ?
+      { ...(serverId ? { server_id: serverId } : room), search:term, author } : null);
   const results = useMemo(() => {
     if (!me) return [];
+    if (b.fetchPage) {
+      const blocked = blockedIds(db, me);
+      return search.rows.filter(m => !blocked.has(m.author_id));
+    }
     const pool = serverId ? db.messages.filter((m) => m.channel_id && db.channels.find((c) => c.id === m.channel_id)?.server_id === serverId) : roomMessages(db, me, room);
     if (panel === "pins") return pool.filter((m) => m.pinned && (room.channel_id ? m.channel_id === room.channel_id : true));
     const from = q.match(/from:(\S+)/)?.[1]; const term = q.replace(/from:\S+/, "").trim().toLowerCase();
     if (!term && !from) return [];
     return pool.filter((m) => !m.deleted && (!term || m.content.toLowerCase().includes(term)) && (!from || byId(db, m.author_id)?.username === from)).slice(-50).reverse();
-  }, [db, me, room, serverId, panel, q]);
+  }, [b, db, me, room, serverId, panel, q, search.rows]);
   return (
     <div className="relative flex items-center gap-1 shrink-0">
       <button aria-pressed={panel === "pins"} className={cx("p-1.5 rounded hover:text-fg", panel === "pins" ? "text-fg" : "text-fg-3")} aria-label="Pinned messages" title="Pinned" onClick={() => setPanel(panel === "pins" ? null : "pins")}><Icon name="pin" size={17} /></button>
       <div className="relative">
-        <input aria-label={serverId ? "Search server" : "Search messages"} className="input h-7 w-28 sm:w-40 focus:w-36 sm:focus:w-56 transition-all text-[13px] pl-7" placeholder={serverId ? "Search server" : "Search"} value={q} onFocus={() => setPanel("search")} onChange={(e) => { setQ(e.target.value); setPanel("search"); }} />
+        <input maxLength={120} aria-label={serverId ? "Search server" : "Search messages"} className="input h-7 w-28 sm:w-40 focus:w-36 sm:focus:w-56 transition-all text-[13px] pl-7" placeholder={serverId ? "Search server" : "Search"} value={q} onFocus={() => setPanel("search")} onChange={(e) => { setQ(e.target.value); setPanel("search"); }} />
         <Icon name="search" size={13} className="absolute left-2 top-2 text-fg-3" />
       </div>
       {panel && (panel === "pins" || q) && (
@@ -534,7 +571,9 @@ export function HeaderTools({ room, serverId }: { room: Room; serverId?: string 
               <div className="text-[13.5px] line-clamp-3">{m.content || (m.poll ? `Poll: ${m.poll.question}` : "Image")}</div>
             </div>
           ))}
-          {!results.length && <p className="px-3 py-5 text-fg-3 text-[13px]">{panel === "pins" ? "Nothing pinned yet." : "No matches."}</p>}
+          {search.loading && <p role="status" className="p-3 text-fg-3">Searching…</p>}
+          {!search.loading && (search.more || search.error) && <button className="btn btn-ghost m-2" onClick={search.earlier}>{search.error ? "Search failed. Retry" : "More results"}</button>}
+          {!results.length && !search.loading && !search.error && <p className="px-3 py-5 text-fg-3 text-[13px]">{panel === "pins" ? "Nothing pinned yet." : "No matches."}</p>}
         </div>
       )}
     </div>
