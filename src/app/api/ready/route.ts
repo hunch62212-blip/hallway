@@ -13,8 +13,9 @@ async function check() {
   if (last && Date.now() - last.at < TTL) return last.ok;
   pending ??= (async () => {
     let ok = false;
-    try {
-      const { data, error } = await sbAdmin().rpc("hallway_ready_v1").abortSignal(AbortSignal.timeout(4000));
+    // One slow reply is not an outage, so try twice before calling it one.
+    for (let i = 0; i < 2 && !ok; i++) try {
+      const { data, error } = await sbAdmin().rpc("hallway_ready_v1").abortSignal(AbortSignal.timeout(5000));
       ok = !error && data === true;
     } catch { /* missing settings or a timeout */ }
     if (!ok) incident("readiness");

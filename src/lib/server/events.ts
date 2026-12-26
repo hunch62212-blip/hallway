@@ -7,15 +7,15 @@ export type Incident = "quota_unavailable" | "action_failed" | "profile_read" | 
   "settings_read" | "attachment_review" | "review_backlog" | "maintenance_failed" | "readiness" | "home_down" |
   "safety_report" | "client_error" | "history_failed" | "blocked_log" | "ai_failed" | "storage_failed" | "admin_read";
 
-/** These page the owner at once. Anything else pages after REPEATS in ten minutes on one server. */
-const URGENT: Partial<Record<Incident, string>> = {
-  quota_unavailable: "the shared limiter is unreachable, so requests are being refused",
-  profile_read: "profiles can't be read, so people can't get in",
-  safety_report: "a safety report could not be saved",
-  review_backlog: "a critical report or a photo has waited over 15 minutes for a moderator",
-  maintenance_failed: "the cleanup and photo review job failed",
-  readiness: "the database or configuration check failed",
-  home_down: "the Dell's cleanup job has stopped, Vercel is covering",
+/** What the phone alert says, and how many times in ten minutes on one server before it is sent. A single slow database
+ *  reply is normal, so the connection ones need repeats. A full outage is reported by scripts/monitor.sh. */
+const PAGE: Partial<Record<Incident, [times: number, text: string]>> = {
+  safety_report: [1, "a safety report could not be saved"],
+  review_backlog: [1, "a critical report or a photo has waited over 15 minutes for a moderator"],
+  home_down: [1, "the Dell's cleanup job has stopped, Vercel is covering"],
+  maintenance_failed: [2, "the cleanup and photo review job keeps failing"],
+  quota_unavailable: [3, "the shared limiter is unreachable, so requests are being refused"],
+  profile_read: [3, "profiles can't be read, so people can't get in"],
 };
 const REPEATS = 5, WINDOW_MS = 10 * 60_000, QUIET_MS = 2 * 3600_000;
 const seen = new Map<Incident, { at: number; n: number; saved: number; paged: number }>();
@@ -39,7 +39,8 @@ export function incident(event: Incident, code?: string) {
   if (now - s.at > WINDOW_MS) { s.at = now; s.n = 0; }
   s.n++;
   const save = now - s.saved > 60_000;
-  const page = (URGENT[event] || s.n >= REPEATS) && now - s.paged > QUIET_MS ? URGENT[event] ?? `repeated errors (${event.replaceAll("_", " ")})` : null;
+  const [times, text] = PAGE[event] ?? [REPEATS, `repeated errors (${event.replaceAll("_", " ")})`];
+  const page = s.n >= times && now - s.paged > QUIET_MS ? text : null;
   if (save) s.saved = now;
   if (page) s.paged = now;
   seen.set(event, s);

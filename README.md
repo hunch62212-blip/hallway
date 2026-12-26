@@ -21,5 +21,14 @@ first, in the order `tests/database.test.ts` runs them. `supabase/v2-pending` is
 - `/api/health`: this host is up. `/api/ready`: settings and database are right too.
 - `scripts/monitor.sh` runs on the Dell every 5 minutes and sends a phone alert (`ALERT_URL`) when the public site fails twice.
 - The app sends its own alert for the serious things listed in `src/lib/server/events.ts`. Alerts never contain names or messages.
+- One slow database reply is logged but does not alert. Repeats do.
 - Admin → Operations shows recent problems, the cleanup job and anything stuck.
 - The Dell runs the cleanup and photo review job every 4 minutes. Vercel runs it once a day as a backup (`CRON_SECRET`).
+
+## Backups
+`scripts/backup.sh` runs on the Dell every night at 9:10 UTC (3:10 am Central in winter). It copies the whole Supabase project (TalkQuote too) to `~/hallway-backups`,
+proves the copy works by restoring it into a throwaway database, and keeps 14 days. AI chats and login sessions are left out.
+
+To put data back, first look at a copy, then restore only what is needed. On the Dell:
+`docker run --rm -v ~/hallway-backups/db:/b:ro postgres:17-alpine pg_restore -a -t messages -f - /b/FILE.dump` prints one table as SQL.
+Never restore a whole file over the live database: it would undo everything since.
