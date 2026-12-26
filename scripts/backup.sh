@@ -25,7 +25,7 @@ OUT="$DIR/db/$STAMP.dump"
 SKIP=(public.ai_chats public.rate_limits auth.sessions auth.refresh_tokens auth.one_time_tokens auth.flow_state
   auth.mfa_amr_claims auth.audit_log_entries auth.oauth_client_states)
 timeout 600 docker run --rm -e PGHOST -e PGPORT -e PGUSER -e PGPASSWORD -e PGDATABASE=postgres -e PGSSLMODE=require "$IMG" \
-  pg_dump -Fc -n public -n auth -n storage "${SKIP[@]/#/--exclude-table-data=}" > "$OUT.part"
+  pg_dump -Fc -n public -n auth -n storage -n hangout "${SKIP[@]/#/--exclude-table-data=}" > "$OUT.part"
 
 STEP="test restore"
 docker run -d --name "$TEST" --network none -m 1g --cpus 2 --tmpfs /var/lib/postgresql/data -e POSTGRES_HOST_AUTH_METHOD=trust "$IMG" >/dev/null
