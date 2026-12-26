@@ -1,0 +1,14 @@
+#!/bin/bash
+# Releases a fix the medic prepared. Usage: ~/.hallway-medic/ship <id>
+set -euo pipefail
+cd "$HOME/.hallway-medic/repo"
+BRANCH=medic/${1:?which fix? see the text from Nyx}
+git rev-parse -q --verify "$BRANCH" >/dev/null || { echo "No fix called $1."; exit 1; }
+git fetch -q origin dell-hosting
+git checkout -q -f -B dell-hosting FETCH_HEAD
+git cherry-pick "$BRANCH"
+git show --stat --patch HEAD
+read -rp "Release this to the live site? (yes/no) " ok; [ "$ok" = yes ] || { git reset -q --hard FETCH_HEAD; exit 1; }
+( set -a; . ~/.claude/secrets/github.env; set +a
+  git -c credential.helper= -c credential.helper='!f(){ echo username=x-access-token; echo "password=$GITHUB_TOKEN"; }; f' push -q origin dell-hosting )
+scripts/deploy.sh

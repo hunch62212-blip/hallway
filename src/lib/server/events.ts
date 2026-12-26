@@ -18,6 +18,8 @@ const PAGE: Partial<Record<Incident, [times: number, text: string]>> = {
   profile_read: [3, "profiles can't be read, so people can't get in"],
 };
 const REPEATS = 5, WINDOW_MS = 10 * 60_000, QUIET_MS = 2 * 3600_000;
+/** 8 to 10am Central the owner is asleep: the alert is delivered silently, and scripts/monitor.sh texts it from Nyx. */
+export const quietHour = (at = new Date()) => ["08", "09"].includes(at.toLocaleString("en-US", { timeZone: "America/Chicago", hour: "2-digit", hourCycle: "h23" }));
 const seen = new Map<Incident, { at: number; n: number; saved: number; paged: number }>();
 
 async function record(event: Incident, id: string, page: string | null, save: boolean) {
@@ -26,7 +28,7 @@ async function record(event: Incident, id: string, page: string | null, save: bo
     save && process.env.SUPABASE_SERVICE_ROLE_KEY
       ? sbAdmin().from("hallway_incidents").insert({ id, event, host, release: process.env.HALLWAY_BUILD ?? null }) : null,
     page && process.env.ALERT_URL
-      ? fetch(process.env.ALERT_URL, { method: "POST", headers: { title: "Hallway problem", priority: "high", tags: "warning" },
+      ? fetch(process.env.ALERT_URL, { method: "POST", headers: { title: "Hallway problem", priority: quietHour() ? "min" : "high", tags: "warning" },
           body: `${page}. Host: ${host}. Reference: ${id.slice(0, 8)}`, signal: AbortSignal.timeout(5000) }) : null,
   ]);
 }

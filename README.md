@@ -32,3 +32,10 @@ proves the copy works by restoring it into a throwaway database, and keeps 14 da
 To put data back, first look at a copy, then restore only what is needed. On the Dell:
 `docker run --rm -v ~/hallway-backups/db:/b:ro postgres:17-alpine pg_restore -a -t messages -f - /b/FILE.dump` prints one table as SQL.
 Never restore a whole file over the live database: it would undo everything since.
+
+## Self-repair (Mac mini)
+`scripts/medic/install.sh` installs a job that watches the alerts. On one, Sonnet finds the cause, Opus fixes a private copy, the
+tests run, and Nyx texts you. Nothing goes live until you run `~/.hallway-medic/ship <id>`. At most 4 runs a day, one an hour per
+kind of alert. Log and reports: `~/.hallway-medic/`.
+
+From 8 to 10am Central alerts arrive silently and Nyx texts them.
